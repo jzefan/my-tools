@@ -128,6 +128,8 @@ pub struct ConvertItem {
     pub page_range: Option<String>,
     pub dpi: Option<u32>,
     pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub rasterize_pdf: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

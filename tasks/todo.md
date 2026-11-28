@@ -1,3 +1,19 @@
+# 电子章
+
+## Plan
+
+- [x] 文档处理增加「电子章」：打开 PDF / DOCX，在页面任意位置放图片章
+- [x] 拖动、缩放、删除；导出为 `原名_盖章.pdf` 或 `原名_盖章.docx`
+- [x] PDF 按页面坐标写入；Word 按页锚点写入浮动图片
+
+## Review
+
+- 侧栏「电子章」已接通
+- `node --test tests/seal.test.ts`：5 passed
+- `cargo test --lib seal_export::`：1 passed
+- `tsc --noEmit`：通过
+- 浏览器：PDF 放置并拖动，Word 第二页放置，导出提示「已保存 note_盖章.docx」
+
 # Docker 安全磁盘清理
 
 ## Plan

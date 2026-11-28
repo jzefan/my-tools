@@ -111,6 +111,7 @@ export interface ConvertItem {
   page_range?: string;
   dpi?: number;
   overwrite?: boolean;
+  rasterize_pdf?: boolean;
 }
 
 export interface PdfToImageRequest {

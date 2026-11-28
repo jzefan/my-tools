@@ -95,6 +95,13 @@ FROM words w
 LEFT JOIN word_progress p ON p.word_id = w.id
 `;
 
+const NCE_BOOKS = [
+  { id: 'nce1', file: '/dicts/nce1.json', base: 1100, label: '新概念英语1册' },
+  { id: 'nce2', file: '/dicts/nce2.json', base: 2100, label: '新概念英语2册' },
+  { id: 'nce3', file: '/dicts/nce3.json', base: 3100, label: '新概念英语3册' },
+  { id: 'nce4', file: '/dicts/nce4.json', base: 4100, label: '新概念英语4册' },
+];
+
 export const TYPING_SAVE_ERROR = 'typing-save-error';
 export const TYPING_SAVE_OK = 'typing-save-ok';
 
@@ -221,17 +228,34 @@ export class TypingDb {
   }
 
   async ensureNce(): Promise<void> {
-    if (this.meta('article:nce1') === '2') return;
-    const response = await fetch('/dicts/nce1.json');
-    if (!response.ok) throw new Error('短文没有载入');
+    let changed = false;
+    for (const book of NCE_BOOKS) {
+      try {
+        changed = (await this.ensureNceBook(book)) || changed;
+      } catch {
+        // 单册缺失或格式错误时保留已有数据，不影响其他册
+      }
+    }
+    if (changed) await this.flush();
+  }
+
+  private async ensureNceBook(book: typeof NCE_BOOKS[number]): Promise<boolean> {
+    const response = await fetch(book.file);
+    if (!response.ok) return false;
     const payload = await response.json() as {
+      v?: number | string;
       book?: string;
       articles?: { title?: string; titleZh?: string; sentences?: unknown }[];
     };
-    const book = payload.book || '新概念英语1册';
+    // 数据文件自带的 v 即版本号：扩充课文后只要把 v 加 1，老数据库就会重新导入
+    const version = String(payload.v ?? '1');
+    if (this.meta(`article:${book.id}`) === version) return false;
     const articles = payload.articles ?? [];
+    if (articles.length === 0) return false;
+    const label = payload.book || book.label;
     this.db.run('BEGIN');
     try {
+      this.db.run('DELETE FROM articles WHERE id BETWEEN ? AND ?', [book.base, book.base + 999]);
       articles.forEach((article, index) => {
         const sentences = pairList(article.sentences);
         if (!article.title || sentences.length === 0) return;
@@ -242,19 +266,19 @@ export class TypingDb {
             title_zh = excluded.title_zh,
             body = excluded.body,
             book = excluded.book
-        `, [1100 + index, article.title, article.titleZh ?? '', JSON.stringify(sentences), book]);
+        `, [book.base + index, article.title, article.titleZh ?? '', JSON.stringify(sentences), label]);
       });
       this.db.run(`
         INSERT INTO meta (k, v) VALUES (?, ?)
         ON CONFLICT(k) DO UPDATE SET v = excluded.v
-      `, ['article:nce1', '2']);
+      `, [`article:${book.id}`, version]);
       this.db.run('COMMIT');
     } catch (error) {
       this.db.run('ROLLBACK');
       throw error;
     }
     this.dirty = true;
-    await this.flush();
+    return true;
   }
 
   recordAnswer(wordId: number, correct: boolean, now: number) {

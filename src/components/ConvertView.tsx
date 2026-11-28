@@ -46,6 +46,7 @@ interface QueueItem {
   outputPath?: string;
   pageRange?: string;
   dpi?: number;
+  rasterizePdf?: boolean;
 }
 
 export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
@@ -56,6 +57,8 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [manualPathInput, setManualPathInput] = useState('');
   const [defaultOutputDir, setDefaultOutputDir] = useState<string>('');
+  const [rasterizePdfDefault, setRasterizePdfDefault] = useState(false);
+  const [defaultDpi, setDefaultDpi] = useState(150);
 
   // Engine status
   const [engineStatus, setEngineStatus] = useState<ConvertEngineStatus | null>(null);
@@ -112,10 +115,12 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
 
       if (mode === 'pdf2image' && ext === 'pdf') {
         targetFormat = 'png';
-      } else if (mode === 'pdf2word' || ext === 'pdf') {
+      } else if (mode === 'pdf2word' && ext === 'pdf') {
         targetFormat = 'docx';
       } else if (mode === 'word2pdf' || ext === 'docx' || ext === 'doc') {
         targetFormat = 'pdf';
+      } else if (ext === 'pdf') {
+        targetFormat = rasterizePdfDefault ? 'pdf' : 'docx';
       }
 
       let defaultOut = '';
@@ -125,6 +130,7 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
         defaultOut = generateDefaultConvertOutputPath(cleanPath, targetFormat);
       }
 
+      const isTargetPdf = targetFormat === 'pdf' || (targetFormat === 'auto' && (ext === 'docx' || ext === 'doc'));
       const newItem: QueueItem = {
         id: `${Date.now()}_${Math.random()}`,
         path: meta.path,
@@ -134,7 +140,8 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
         targetFormat,
         outputPath: defaultOut,
         pageRange: 'all',
-        dpi: 150,
+        dpi: defaultDpi,
+        rasterizePdf: isTargetPdf ? rasterizePdfDefault : false,
       };
 
       setQueue((prev) => [...prev, newItem]);
@@ -198,7 +205,13 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
           } else if (targetFormat === 'docx' || targetFormat === 'pdf') {
             outputPath = generateDefaultConvertOutputPath(item.path, targetFormat);
           }
-          return { ...item, targetFormat, outputPath };
+          const rasterizePdf =
+            targetFormat === 'pdf'
+              ? item.extension === 'pdf'
+                ? true
+                : (item.rasterizePdf ?? rasterizePdfDefault)
+              : false;
+          return { ...item, targetFormat, outputPath, rasterizePdf };
         }
         return item;
       })
@@ -216,6 +229,36 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
   const handleUpdateDpi = (id: string, dpi: number) => {
     setQueue((prev) =>
       prev.map((item) => (item.id === id ? { ...item, dpi } : item))
+    );
+  };
+
+  // Update rasterize PDF flag per item
+  const handleUpdateItemRasterizePdf = (id: string, rasterizePdf: boolean) => {
+    setQueue((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, rasterizePdf } : item))
+    );
+  };
+
+  // Toggle global default for rasterize PDF
+  const handleToggleRasterizePdfDefault = (checked: boolean) => {
+    setRasterizePdfDefault(checked);
+    setQueue((prev) =>
+      prev.map((item) => {
+        const ext = item.extension.toLowerCase();
+        const isTargetPdf = item.targetFormat === 'pdf' || (item.targetFormat === 'auto' && (ext === 'docx' || ext === 'doc'));
+        if (isTargetPdf) {
+          return { ...item, rasterizePdf: checked, dpi: item.dpi || defaultDpi };
+        }
+        return item;
+      })
+    );
+  };
+
+  // Update default DPI
+  const handleDefaultDpiChange = (dpi: number) => {
+    setDefaultDpi(dpi);
+    setQueue((prev) =>
+      prev.map((item) => (item.rasterizePdf ? { ...item, dpi } : item))
     );
   };
 
@@ -242,10 +285,16 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
           targetFormat = 'pdf';
           outputPath = generateDefaultConvertOutputPath(item.path, 'pdf');
         } else {
-          targetFormat = ext === 'pdf' ? 'docx' : 'pdf';
+          targetFormat = ext === 'pdf' ? (rasterizePdfDefault ? 'pdf' : 'docx') : 'pdf';
           outputPath = generateDefaultConvertOutputPath(item.path, targetFormat);
         }
-        return { ...item, targetFormat, outputPath };
+        const isTargetPdf = targetFormat === 'pdf' || (targetFormat === 'auto' && (ext === 'docx' || ext === 'doc'));
+        return {
+          ...item,
+          targetFormat,
+          outputPath,
+          rasterizePdf: isTargetPdf ? rasterizePdfDefault : false,
+        };
       })
     );
   };
@@ -262,8 +311,9 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
       output_path: q.outputPath && q.outputPath.trim().length > 0 ? q.outputPath.trim() : undefined,
       target_format: q.targetFormat,
       page_range: q.pageRange && q.pageRange !== 'all' ? q.pageRange : undefined,
-      dpi: q.dpi || 150,
+      dpi: q.dpi || defaultDpi || 150,
       overwrite: forceOverwrite,
+      rasterize_pdf: q.rasterizePdf,
     }));
 
     if (!forceOverwrite) {
@@ -378,6 +428,10 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
               </div>
               <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
                 <span className="text-slate-600 dark:text-slate-400">PDF 转 Word（内置）</span>
+                <span className="text-emerald-600 dark:text-emerald-400 font-medium text-[11px]">已就绪</span>
+              </div>
+              <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
+                <span className="text-slate-600 dark:text-slate-400">Word 转 PDF（内置）</span>
                 <span className="text-emerald-600 dark:text-emerald-400 font-medium text-[11px]">已就绪</span>
               </div>
               <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
@@ -552,6 +606,33 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
               </button>
             </div>
           </div>
+
+          {/* Rasterize PDF Option */}
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs">
+            <label className="flex items-center space-x-2 text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rasterizePdfDefault}
+                onChange={(e) => handleToggleRasterizePdfDefault(e.target.checked)}
+                className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <span>每页转换为图片然后生成pdf</span>
+            </label>
+            {rasterizePdfDefault && (
+              <div className="flex items-center space-x-1.5 text-[11px] text-slate-500">
+                <span>清晰度:</span>
+                <select
+                  value={defaultDpi}
+                  onChange={(e) => handleDefaultDpiChange(Number(e.target.value))}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 focus:outline-hidden"
+                >
+                  <option value={150}>150 DPI (推荐)</option>
+                  <option value={200}>200 DPI (高清)</option>
+                  <option value={300}>300 DPI (超清)</option>
+                </select>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Queue List Card */}
@@ -638,6 +719,7 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
                           {isPdf ? (
                             <>
                               <option value="docx">Word (.docx)</option>
+                              <option value="pdf">图片型 PDF (.pdf)</option>
                               <option value="png">PNG 图片</option>
                               <option value="jpg">JPG 图片</option>
                               <option value="auto">自动识别</option>
@@ -651,6 +733,40 @@ export const ConvertView: React.FC<ConvertViewProps> = ({ initialFile }) => {
                           )}
                         </select>
                       </div>
+
+                      {/* Rasterize PDF Option per item */}
+                      {(item.targetFormat === 'pdf' || (!isPdf && item.targetFormat === 'auto')) && (
+                        <div className="flex items-center space-x-2">
+                          <label className="flex items-center space-x-1.5 text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={item.rasterizePdf || false}
+                              onChange={(e) =>
+                                handleUpdateItemRasterizePdf(item.id, e.target.checked)
+                              }
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                            />
+                            <span>每页转换为图片然后生成pdf</span>
+                          </label>
+
+                          {item.rasterizePdf && (
+                            <div className="flex items-center space-x-1 text-[11px] text-slate-500">
+                              <span>清晰度:</span>
+                              <select
+                                value={item.dpi || 150}
+                                onChange={(e) =>
+                                  handleUpdateDpi(item.id, Number(e.target.value))
+                                }
+                                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 focus:outline-hidden"
+                              >
+                                <option value={150}>150 DPI</option>
+                                <option value={200}>200 DPI</option>
+                                <option value={300}>300 DPI</option>
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* PDF to Image specific options */}
                       {isPdf && (item.targetFormat === 'png' || item.targetFormat === 'jpg' || item.targetFormat === 'image') && (

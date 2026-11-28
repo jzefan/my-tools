@@ -48,6 +48,9 @@ const lucideDummy = 'data:text/javascript;base64,' + Buffer.from(`
   export const MessageSquareText = dummy;
   export const Wrench = dummy;
   export const PackageX = dummy;
+  export const Stamp = dummy;
+  export const Container = dummy;
+  export const SlidersHorizontal = dummy;
 `).toString('base64');
 
 const mediaTypesUrl = moduleUrl('../src/types/media.ts');

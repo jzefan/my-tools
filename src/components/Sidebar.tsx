@@ -13,6 +13,7 @@ import {
   getEnabledSuites,
   SuiteConfig,
 } from '../suites';
+import { isWindows } from '../utils/platform';
 
 interface SidebarProps {
   activeSuite: SuiteId;
@@ -37,6 +38,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const currentSuite: SuiteConfig =
     enabledSuites.find((s) => s.id === activeSuite) || enabledSuites[0];
 
+  const windows = isWindows();
   const subItems = currentSuite.subItems || [];
 
   return (
@@ -45,9 +47,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         isCollapsed ? 'w-16 items-center' : 'w-64'
       }`}
     >
-      {/* macOS window drag area & header */}
+      {/* Window drag area & header */}
       <div
-        className={`titlebar-drag ${flushTop ? 'pt-3' : 'pt-8'} pb-3 flex items-center shrink-0 ${
+        className={`titlebar-drag ${flushTop || windows ? 'pt-3' : 'pt-8'} pb-3 flex items-center shrink-0 ${
           isCollapsed ? 'px-2 justify-center' : 'px-4 justify-between space-x-2.5'
         }`}
       >
@@ -172,10 +174,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="p-3 border-t border-slate-200/80 dark:border-slate-800 w-full">
           <div className="bg-white/70 dark:bg-slate-800/70 rounded-xl p-2.5 border border-slate-200/60 dark:border-slate-700/60 shadow-2xs">
             <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              <span>访达右键快捷操作</span>
-              {integrationStatus?.macos_service_installed ? (
+              <span>{windows ? '系统右键菜单' : '访达右键快捷操作'}</span>
+              {(windows ? integrationStatus?.platform === 'windows' : integrationStatus?.macos_service_installed) ? (
                 <span className="flex items-center text-emerald-600 dark:text-emerald-400 text-[10px]">
-                  <CheckCircle2 className="w-3 h-3 mr-0.5" /> 已启用
+                  <CheckCircle2 className="w-3 h-3 mr-0.5" /> {windows ? '可配置' : '已启用'}
                 </span>
               ) : (
                 <span className="flex items-center text-amber-600 dark:text-amber-400 text-[10px]">
@@ -184,11 +186,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
             <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
-              {integrationStatus?.macos_service_installed
-                ? '右键文件快速处理'
-                : '在访达右键中直接使用'}
+              {windows
+                ? '在资源管理器右键中快速处理'
+                : integrationStatus?.macos_service_installed
+                  ? '右键文件快速处理'
+                  : '在访达右键中直接使用'}
             </p>
-            {!integrationStatus?.macos_service_installed && (
+            {(windows || !integrationStatus?.macos_service_installed) && (
               <button
                 type="button"
                 onClick={() => setActiveTab('system')}

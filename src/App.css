@@ -270,3 +270,207 @@
   padding: 6px 10px;
 }
 
+.seal-docx .seal-page-wrapper {
+  background: transparent !important;
+  padding: 0 0 8px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+}
+
+.seal-docx .seal-page-wrapper > section.seal-page {
+  margin-bottom: 16px !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16) !important;
+}
+
+.seal-docx p.seal-toc-line {
+  display: flex;
+  align-items: baseline;
+  width: 100%;
+}
+
+.seal-docx .seal-toc-leader {
+  flex: 1 1 auto;
+  align-self: flex-end;
+  height: 0;
+  min-width: 1.5em;
+  margin: 0 0.45em 0.28em;
+  border-bottom: 1px dotted currentColor;
+}
+
+/* ==========================================================================
+   Windows Native (Fluent / Win11) Appearance
+   Applied only when html[data-platform="windows"] is active.
+   ========================================================================== */
+html[data-platform="windows"] {
+  --font-sans: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --win-bg-canvas: #f3f3f3;
+  --win-bg-surface: #ffffff;
+  --win-bg-subtle: #f9f9f9;
+  --win-bg-hover: rgba(0, 0, 0, 0.0373);
+  --win-bg-active: rgba(0, 0, 0, 0.0578);
+  --win-border: #e5e5e5;
+  --win-border-strong: #d1d1d1;
+  --win-text-primary: #1b1b1b;
+  --win-text-secondary: #5c5c5c;
+  --win-accent: #0067c0;
+  --win-accent-hover: #005fb8;
+  --win-accent-tint: #ebf3fc;
+  --win-accent-border: #b4d6fa;
+  color-scheme: light;
+}
+
+html[data-platform="windows"] body {
+  font-family: var(--font-sans);
+  background-color: var(--win-bg-canvas);
+  color: var(--win-text-primary);
+  -webkit-font-smoothing: auto;
+}
+
+/* Neutral Win11 Mica-like frame, sidebar & header surfaces */
+html[data-platform="windows"] .bg-slate-100,
+html[data-platform="windows"] .bg-slate-50,
+html[data-platform="windows"] .bg-slate-50\/80,
+html[data-platform="windows"] .bg-slate-50\/50 {
+  background-color: var(--win-bg-canvas);
+}
+
+html[data-platform="windows"] aside {
+  background-color: var(--win-bg-canvas);
+  border-color: var(--win-border);
+  backdrop-filter: none;
+}
+
+html[data-platform="windows"] main,
+html[data-platform="windows"] .bg-white,
+html[data-platform="windows"] .bg-white\/80,
+html[data-platform="windows"] .bg-white\/70 {
+  background-color: var(--win-bg-surface);
+}
+
+html[data-platform="windows"] .border-slate-200,
+html[data-platform="windows"] .border-slate-200\/80,
+html[data-platform="windows"] .border-slate-200\/60,
+html[data-platform="windows"] .border-slate-100 {
+  border-color: var(--win-border);
+}
+
+html[data-platform="windows"] .text-slate-900,
+html[data-platform="windows"] .text-slate-800 {
+  color: var(--win-text-primary);
+}
+
+html[data-platform="windows"] .text-slate-600,
+html[data-platform="windows"] .text-slate-500 {
+  color: var(--win-text-secondary);
+}
+
+/* Windows Fluent Accent Blue (#0067C0) replacing macOS indigo/violet */
+html[data-platform="windows"] .bg-indigo-600,
+html[data-platform="windows"] .bg-indigo-500 {
+  background-color: var(--win-accent);
+}
+
+html[data-platform="windows"] .bg-indigo-600:hover,
+html[data-platform="windows"] .bg-indigo-500:hover,
+html[data-platform="windows"] .hover\:bg-indigo-500:hover,
+html[data-platform="windows"] .hover\:bg-indigo-600:hover {
+  background-color: var(--win-accent-hover);
+}
+
+html[data-platform="windows"] .bg-indigo-50,
+html[data-platform="windows"] .bg-indigo-100 {
+  background-color: var(--win-accent-tint);
+}
+
+html[data-platform="windows"] .text-indigo-700,
+html[data-platform="windows"] .text-indigo-600,
+html[data-platform="windows"] .text-indigo-500 {
+  color: var(--win-accent);
+}
+
+html[data-platform="windows"] .border-indigo-500 {
+  border-color: var(--win-accent);
+}
+
+html[data-platform="windows"] .border-indigo-300,
+html[data-platform="windows"] .border-indigo-200 {
+  border-color: var(--win-accent-border);
+}
+
+html[data-platform="windows"] .from-indigo-600.to-violet-500 {
+  background-image: none;
+  background-color: var(--win-accent);
+  box-shadow: none;
+}
+
+/* Windows 11 restrained Fluent radii & flat elevation */
+html[data-platform="windows"] .rounded-2xl {
+  border-radius: 8px;
+}
+
+html[data-platform="windows"] .rounded-xl {
+  border-radius: 6px;
+}
+
+html[data-platform="windows"] .shadow-md,
+html[data-platform="windows"] .shadow-sm {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+html[data-platform="windows"] ::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.24);
+}
+
+html[data-platform="windows"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.42);
+}
+
+/* Windows 11 Dark Mode */
+@media (prefers-color-scheme: dark) {
+  html[data-platform="windows"] {
+    --win-bg-canvas: #202020;
+    --win-bg-surface: #2b2b2b;
+    --win-bg-subtle: #272727;
+    --win-border: rgba(255, 255, 255, 0.08);
+    --win-border-strong: rgba(255, 255, 255, 0.14);
+    --win-text-primary: #f3f3f3;
+    --win-text-secondary: #b3b3b3;
+    --win-accent: #60cdff;
+    --win-accent-hover: #77d4ff;
+    --win-accent-tint: rgba(96, 205, 255, 0.14);
+    --win-accent-border: rgba(96, 205, 255, 0.32);
+    color-scheme: dark;
+  }
+
+  html[data-platform="windows"] .dark\:bg-slate-950,
+  html[data-platform="windows"] .dark\:bg-slate-900,
+  html[data-platform="windows"] .dark\:bg-slate-900\/80,
+  html[data-platform="windows"] .dark\:bg-slate-900\/70,
+  html[data-platform="windows"] .dark\:bg-slate-900\/60 {
+    background-color: var(--win-bg-canvas);
+  }
+
+  html[data-platform="windows"] main,
+  html[data-platform="windows"] .dark\:bg-slate-800\/60,
+  html[data-platform="windows"] .dark\:bg-slate-800\/50 {
+    background-color: var(--win-bg-surface);
+  }
+
+  html[data-platform="windows"] .dark\:border-slate-800,
+  html[data-platform="windows"] .dark\:border-slate-700,
+  html[data-platform="windows"] .dark\:border-slate-700\/60 {
+    border-color: var(--win-border);
+  }
+
+  html[data-platform="windows"] .bg-indigo-600,
+  html[data-platform="windows"] .bg-indigo-500 {
+    background-color: #0067c0;
+    color: #ffffff;
+  }
+
+  html[data-platform="windows"] ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.22);
+  }
+}
+

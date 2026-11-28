@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { generateDefaultConvertOutputPath, getPathBasename } from '../utils/format';
 import {
   CompressRequest,
   CompressResult,
@@ -201,6 +202,20 @@ export const api = {
   },
 
   convertDocuments: async (request: ConvertRequest): Promise<ConvertResult> => {
+    const isDocxToPdfItem = (item: ConvertRequest['items'][number]) =>
+      /\.docx$/i.test(item.input_path) && /^(pdf|auto)?$/i.test(item.target_format || '');
+
+    const resolveDocxPdfOutput = (item: ConvertRequest['items'][number]) => {
+      if (item.output_path && item.output_path.trim()) return item.output_path.trim();
+      const defaultPath = generateDefaultConvertOutputPath(item.input_path, 'pdf');
+      if (request.default_output_dir && request.default_output_dir.trim()) {
+        const dir = request.default_output_dir.trim().replace(/[\\/]+$/, '');
+        const sep = dir.includes('\\') ? '\\' : '/';
+        return `${dir}${sep}${getPathBasename(defaultPath)}`;
+      }
+      return defaultPath;
+    };
+
     if (!isTauriEnvironment()) {
       const results: ConvertResult['results'] = [];
       for (const item of request.items) {
@@ -250,11 +265,41 @@ export const api = {
             continue;
           }
         }
+        if (stored && isDocxToPdfItem(item)) {
+          try {
+            const { docxToPdf } = await import('../utils/docxToPdf');
+            const { bytes, pageCount } = await docxToPdf(stored.bytes.slice(), { dpi: item.dpi });
+            const outName = stored.item.name.replace(/\.docx$/i, '') + '.pdf';
+            triggerWebDownload(outName, bytes, 'application/pdf');
+            const engine = `内置 WebView 排版引擎（共 ${pageCount} 页）`;
+            results.push({
+              input_path: item.input_path,
+              output_path: item.output_path || `/workspace/documents/${outName}`,
+              success: true,
+              message: `转换成功并已触发下载（${engine}）`,
+              original_size: stored.bytes.byteLength,
+              converted_size: bytes.byteLength,
+              engine_used: engine,
+            });
+            continue;
+          } catch (error) {
+            results.push({
+              input_path: item.input_path,
+              output_path: item.output_path || '',
+              success: false,
+              message: `转换失败：${error instanceof Error ? error.message : String(error)}`,
+              original_size: stored.bytes.byteLength,
+              converted_size: 0,
+              engine_used: '内置 WebView 排版引擎',
+            });
+            continue;
+          }
+        }
         results.push({
           input_path: item.input_path,
           output_path: item.output_path || '',
           success: false,
-          message: '网页预览模式仅支持浏览器选择的 PDF 转 Word，其余格式请使用桌面端',
+          message: '网页预览模式仅支持浏览器选择的 PDF 转 Word 或 DOCX 转 PDF，其余格式请使用桌面端',
           original_size: stored?.bytes.byteLength ?? 0,
           converted_size: 0,
           engine_used: 'browser',
@@ -268,12 +313,49 @@ export const api = {
       };
     }
 
-    const usesPdfWord = request.items.some(item => /\.pdf$/i.test(item.input_path) &&
-      /^(docx|doc|auto)?$/i.test(item.target_format));
-    if (!usesPdfWord) return await invoke<ConvertResult>('convert_documents', { request });
+    const usesLocalFrontend = request.items.some(
+      (item) =>
+        (/\.pdf$/i.test(item.input_path) && /^(docx|doc|auto)?$/i.test(item.target_format)) ||
+        isDocxToPdfItem(item),
+    );
+    if (!usesLocalFrontend) return await invoke<ConvertResult>('convert_documents', { request });
 
     const results: ConvertResult['results'] = [];
     for (const item of request.items) {
+      if (isDocxToPdfItem(item)) {
+        const outputPath = resolveDocxPdfOutput(item);
+        const overwrite = item.overwrite ?? request.overwrite ?? false;
+        try {
+          const sourceBuffer = await invoke<ArrayBuffer>('read_document_bytes', { path: item.input_path });
+          const sourceBytes = new Uint8Array(sourceBuffer);
+          const { docxToPdf } = await import('../utils/docxToPdf');
+          const { bytes, pageCount } = await docxToPdf(sourceBytes, { dpi: item.dpi });
+          const encodedPath = new TextEncoder().encode(outputPath);
+          const pathHeader = btoa(Array.from(encodedPath, (byte) => String.fromCharCode(byte)).join(''));
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          const size = await invoke<number>('save_local_word_pdf', copy, {
+            headers: {
+              'x-doc-tools-output': pathHeader,
+              'x-doc-tools-overwrite': String(overwrite),
+            },
+          });
+          const engine = `内置 WebView 排版引擎（共 ${pageCount} 页）`;
+          results.push({
+            input_path: item.input_path,
+            output_path: outputPath,
+            success: true,
+            message: `转换成功（${engine}）`,
+            original_size: sourceBytes.byteLength,
+            converted_size: size,
+            engine_used: engine,
+          });
+          continue;
+        } catch {
+          // Fall back to backend native engines (MS Word / LibreOffice / Pages) if WebView render fails
+        }
+      }
+
       const batch = await invoke<ConvertResult>('convert_documents', { request: { ...request, items: [item] } });
       const { local_pdf_pages: pages, ...result } = batch.results[0];
       if (pages) {
@@ -342,12 +424,15 @@ export const api = {
     return await invoke<ConvertEngineStatus>('get_convert_engine_status');
   },
 
-  pickFileDialog: async (prompt?: string, forFolder?: boolean): Promise<string | null> => {
+  pickFileDialog: async (prompt?: string, forFolder?: boolean, extensions?: string[]): Promise<string | null> => {
     if (!isTauriEnvironment()) {
       if (forFolder) {
         return '/workspace/documents';
       }
-      const file = await pickWebFile();
+      const accept = extensions?.length
+        ? extensions.map((item) => (item.startsWith('.') ? item : `.${item}`)).join(',')
+        : undefined;
+      const file = accept ? await pickWebFile(accept) : await pickWebFile();
       if (!file) return null;
       const bytes = new Uint8Array(await file.arrayBuffer());
       const virtualPath = `/workspace/documents/${file.name}`;
@@ -355,7 +440,35 @@ export const api = {
       webFileStore.set(virtualPath, { item, bytes });
       return virtualPath;
     }
-    return await invoke<string | null>('pick_file_dialog', { prompt, forFolder });
+    return await invoke<string | null>('pick_file_dialog', { prompt, forFolder, extensions });
+  },
+
+  readDocumentBytes: async (path: string): Promise<Uint8Array> => {
+    if (!isTauriEnvironment()) {
+      const stored = webFileStore.get(path);
+      if (!stored) throw new Error('找不到文件');
+      return stored.bytes.slice();
+    }
+    const data = await invoke<ArrayBuffer>('read_document_bytes', { path });
+    return new Uint8Array(data);
+  },
+
+  saveStampedFile: async (path: string, bytes: Uint8Array): Promise<void> => {
+    if (!isTauriEnvironment()) {
+      const name = getPathBasename(path);
+      const mime = path.toLowerCase().endsWith('.docx')
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : 'application/pdf';
+      triggerWebDownload(name, bytes, mime);
+      return;
+    }
+    const encoded = new TextEncoder().encode(path);
+    const pathHeader = btoa(Array.from(encoded, (byte) => String.fromCharCode(byte)).join(''));
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    await invoke('save_stamped_file', copy, {
+      headers: { 'x-doc-tools-output': pathHeader },
+    });
   },
 
   openFilePath: async (path: string): Promise<void> => {

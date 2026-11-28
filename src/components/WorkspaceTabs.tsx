@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LayoutGrid, Plus, X } from 'lucide-react';
 import { SuiteConfig, SuiteId } from '../suites';
+import { isWindows } from '../utils/platform';
 
 interface WorkspaceTabsProps {
   suites: SuiteConfig[];
@@ -148,8 +149,13 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
     );
   }
 
+  const windows = isWindows();
   return (
-    <div className="titlebar-drag relative z-30 shrink-0 flex items-end gap-1 pl-20 pr-2 pt-7 bg-slate-100 dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800">
+    <div
+      className={`titlebar-drag relative z-30 shrink-0 flex items-end gap-1 bg-slate-100 dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 ${
+        windows ? 'px-3 pt-1.5' : 'pl-20 pr-2 pt-7'
+      }`}
+    >
       {bar}
     </div>
   );

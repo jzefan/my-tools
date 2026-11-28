@@ -14,6 +14,8 @@ import {
   DockerScanResult,
   DockerCleanupRequest,
   DockerCleanupResult,
+  OptimizerScanResult,
+  OptimizerActionResult,
 } from '../types/cleaner';
 import { computeUninstallSummary, sumResidualBytes } from '../utils/appUninstaller';
 
@@ -23,6 +25,8 @@ class CleanerApiService {
       // Browser preview mock data
       return {
         supported: true,
+        scan_id: 1,
+        system_drive: null,
         total_scanned_bytes: 8520000000,
         total_safe_bytes: 6200000000,
         total_recommended_bytes: 1800000000,
@@ -46,12 +50,14 @@ class CleanerApiService {
             is_permission_denied: false,
             details: [
               {
+                id: "0",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/WebKit',
                 name: 'WebKit 页面渲染缓存',
                 size_bytes: 1400000000,
                 file_count: 8200,
               },
               {
+                id: "1",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/com.tencent.xinWeChat.MiniProgram',
                 name: '小程序资源解压包',
                 size_bytes: 750000000,
@@ -72,12 +78,14 @@ class CleanerApiService {
             is_permission_denied: false,
             details: [
               {
+                id: "2",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/Images',
                 name: '朋友圈缩略图片',
                 size_bytes: 1100000000,
                 file_count: 6500,
               },
               {
+                id: "3",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/Timeline',
                 name: '公众号多媒体缓存',
                 size_bytes: 750000000,
@@ -98,18 +106,21 @@ class CleanerApiService {
             is_permission_denied: false,
             details: [
               {
+                id: "4",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/account/msg/attach/session1/2026-03',
                 name: '2026年03月',
                 size_bytes: 548110000,
                 file_count: 3820,
               },
               {
+                id: "5",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/account/msg/attach/session1/2026-02',
                 name: '2026年02月',
                 size_bytes: 211980000,
                 file_count: 1940,
               },
               {
+                id: "6",
                 path: '~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/account/msg/attach/session1/2026-01',
                 name: '2026年01月',
                 size_bytes: 154740000,
@@ -130,6 +141,7 @@ class CleanerApiService {
             is_permission_denied: false,
             details: [
               {
+                id: "7",
                 path: '~/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/GPUCache',
                 name: 'GPUCache 渲染着色器',
                 size_bytes: 520000000,
@@ -170,11 +182,11 @@ class CleanerApiService {
     return await invoke<DiskCleanScanResult>('scan_disk_clean_items');
   }
 
-  async scanDiskUsage(path: string): Promise<DiskUsageScan> {
+  async scanDiskUsage(path?: string): Promise<DiskUsageScan> {
     if (!isTauriEnvironment()) {
-      return mockDiskUsage(path);
+      return mockDiskUsage(path ?? MOCK_USAGE_HOME);
     }
-    return await invoke<DiskUsageScan>('scan_disk_usage', { path });
+    return await invoke<DiskUsageScan>('scan_disk_usage', { path: path ?? null });
   }
 
   async executeClean(request: CleanExecutionRequest): Promise<CleanExecutionResult> {
@@ -192,23 +204,23 @@ class CleanerApiService {
   async deleteUsagePath(path: string): Promise<UsageDeleteResult> {
     if (!isTauriEnvironment()) {
       if (!path.startsWith('/Users/me/')) {
-        return { success: false, errors: ['只能删除用户目录下的文件夹'] };
+        return {
+          success: false, errors: ['只能删除用户目录下的文件夹'],
+          permission_denied: false, authorization_id: null, cancelled: false,
+        };
       }
-      return { success: true, errors: [] };
+      return { success: true, errors: [], permission_denied: false, authorization_id: null, cancelled: false };
     }
     return await invoke<UsageDeleteResult>('delete_disk_usage_path', { path });
   }
 
-  async cleanSpecificPath(path: string): Promise<CleanExecutionResult> {
-    if (!isTauriEnvironment()) {
-      return {
-        freed_bytes: 520000000,
-        deleted_files_count: 320,
-        errors: [],
-        success: true,
-      };
-    }
-    return await invoke<CleanExecutionResult>('execute_disk_clean_path', { path });
+  async retryUsageDeleteAsAdmin(authorizationId: number): Promise<UsageDeleteResult> {
+    return await invoke<UsageDeleteResult>('retry_disk_usage_delete_as_admin', { authorizationId });
+  }
+
+  async openWindowsCleanup(target: 'storage' | 'recycle_bin' | 'apps'): Promise<void> {
+    if (!isTauriEnvironment()) return;
+    await invoke('open_windows_cleanup', { target });
   }
 
   async openFullDiskAccessSettings(): Promise<boolean> {
@@ -264,11 +276,92 @@ class CleanerApiService {
     }
     return await invoke<DockerCleanupResult>('execute_docker_cleanup', { request });
   }
+
+  async scanSystemOptimizer(): Promise<OptimizerScanResult> {
+    if (!isTauriEnvironment()) {
+      return mockOptimizerScan();
+    }
+    return await invoke<OptimizerScanResult>('scan_system_optimizer');
+  }
+
+  async setStartupItemEnabled(id: string, enabled: boolean): Promise<OptimizerActionResult> {
+    if (!isTauriEnvironment()) {
+      return { success: true, message: enabled ? '已启用启动项' : '已禁用启动项', errors: [] };
+    }
+    return await invoke<OptimizerActionResult>('set_startup_item_enabled', { id, enabled });
+  }
+
+  async deleteStartupItem(id: string): Promise<OptimizerActionResult> {
+    if (!isTauriEnvironment()) {
+      return { success: true, message: '已清理启动项', errors: [] };
+    }
+    return await invoke<OptimizerActionResult>('delete_startup_item', { id });
+  }
+
+  async setWindowsServiceState(serviceName: string, disable: boolean): Promise<OptimizerActionResult> {
+    if (!isTauriEnvironment()) {
+      return { success: true, message: disable ? `已关闭服务 ${serviceName}` : `已恢复服务 ${serviceName}`, errors: [] };
+    }
+    return await invoke<OptimizerActionResult>('set_windows_service_state', { serviceName, disable });
+  }
+
+  async batchDisableWindowsServices(serviceNames: string[]): Promise<OptimizerActionResult> {
+    if (!isTauriEnvironment()) {
+      return { success: true, message: `已关闭 ${serviceNames.length} 项服务`, errors: [] };
+    }
+    return await invoke<OptimizerActionResult>('batch_disable_windows_services', { serviceNames });
+  }
+}
+
+function mockOptimizerScan(): OptimizerScanResult {
+  return {
+    supported: true,
+    platform: 'windows',
+    startup_items: [
+      {
+        id: 'hkcu_run:OneDrive',
+        name: 'OneDrive',
+        command: 'C:\\Users\\Demo\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe /background',
+        location: '当前用户注册表 (HKCU)',
+        enabled: true,
+        protected: false,
+      },
+      {
+        id: 'hklm64_run:SecurityHealth',
+        name: 'SecurityHealth',
+        command: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
+        location: '系统注册表 (HKLM)',
+        enabled: true,
+        protected: true,
+      },
+    ],
+    services: [
+      {
+        name: 'DiagTrack',
+        display_name: '诊断与遥测 (DiagTrack)',
+        description: '收集并上传系统诊断和使用体验数据',
+        status: 'running',
+        start_type: 'auto',
+        recommended_disable: true,
+        can_restore: false,
+      },
+      {
+        name: 'SysMain',
+        display_name: 'SysMain (Superfetch)',
+        description: '后台预加载常用程序，固态硬盘可关闭以降低磁盘占用',
+        status: 'running',
+        start_type: 'auto',
+        recommended_disable: true,
+        can_restore: false,
+      },
+    ],
+  };
 }
 
 export const cleanerApi = new CleanerApiService();
 
 const GiB = 1024 ** 3;
+const MOCK_USAGE_HOME = '/Users/me';
 
 function usageEntry(
   name: string,
@@ -283,6 +376,7 @@ function usageEntry(
     path,
     size_bytes: size,
     file_count: fileCount,
+    modified_at: kind === 'volume' ? null : 1_795_683_600,
     kind,
     permission_denied: denied,
   };
@@ -298,7 +392,7 @@ function mockScan(
     supported: true,
     root_path: path,
     root_name: path === '/' ? '本机磁盘' : path.split('/').filter(Boolean).pop() || path,
-    home_path: '/Users/me',
+    home_path: MOCK_USAGE_HOME,
     size_bytes: entries.reduce((sum, entry) => sum + entry.size_bytes, 0),
     file_count: entries.reduce((sum, entry) => sum + entry.file_count, 0),
     entries,
@@ -390,6 +484,8 @@ const uninstalledMockAppIds = new Set<string>();
 
 function mockDockerScan(): DockerScanResult {
   return {
+    scan_id: 1,
+    target: "Docker Desktop",
     cli_available: true,
     daemon_running: true,
     docker_path: '/usr/local/bin/docker',
@@ -430,11 +526,11 @@ function mockDockerScan(): DockerScanResult {
       {
         id: 'stopped_containers',
         name: '已停止的容器',
-        risk_level: 'safe',
-        description: '删除 exited 容器',
-        reclaimable_bytes: Math.round(0.9 * GiB),
+        risk_level: 'caution',
+        description: '永久删除扫描到的已停止容器及其可写层',
+        reclaimable_bytes: 0,
         item_count: 9,
-        default_selected: true,
+        default_selected: false,
       },
       {
         id: 'dangling_images',

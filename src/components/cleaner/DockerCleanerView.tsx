@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -45,6 +45,7 @@ export const DockerCleanerView: React.FC = () => {
   const [isScanning, setIsScanning] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isCleaning, setIsCleaning] = useState(false);
+  const cleaningRef = useRef(false);
   const [summary, setSummary] = useState<{
     freedBytes: number;
     errors: string[];
@@ -74,7 +75,7 @@ export const DockerCleanerView: React.FC = () => {
   const selectedBytes = useMemo(() => {
     if (!scan) return 0;
     return scan.actions
-      .filter((a) => selectedIds.has(a.id))
+      .filter((a) => selectedIds.has(a.id) && (a.id !== 'dangling_images' || !selectedIds.has('unused_images')))
       .reduce((sum, a) => sum + a.reclaimable_bytes, 0);
   }, [scan, selectedIds]);
 
@@ -95,16 +96,16 @@ export const DockerCleanerView: React.FC = () => {
   };
 
   const handleClean = async () => {
-    if (selectedIds.size === 0) return;
-    const hasVolume = selectedIds.has('unused_volumes');
-    const msg = hasVolume
-      ? `将清理 ${selectedIds.size} 项（含数据卷）。确认？`
-      : `将清理 ${selectedIds.size} 项。确认？`;
-    if (!(await confirmDialog(msg))) return;
-
+    if (!scan?.scan_id || !scan.target || isScanning || cleaningRef.current || selectedIds.size === 0) return;
+    const risky = scan.actions.filter((action) => selectedIds.has(action.id) && action.risk_level !== 'safe');
+    const details = risky.length ? `\n含 ${risky.map((action) => action.description).join('、')}` : '';
+    const msg = `在 ${scan.target} 永久清理 ${selectedIds.size} 项？${details}`;
+    cleaningRef.current = true;
     setIsCleaning(true);
     try {
+      if (!(await confirmDialog(msg))) return;
       const res = await cleanerApi.executeDockerCleanup({
+        scan_id: scan.scan_id,
         action_ids: Array.from(selectedIds),
       });
       setSummary({ freedBytes: res.freed_bytes, errors: res.errors });
@@ -113,6 +114,7 @@ export const DockerCleanerView: React.FC = () => {
       await alertDialog(`清理失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsCleaning(false);
+      cleaningRef.current = false;
     }
   };
 
@@ -126,6 +128,7 @@ export const DockerCleanerView: React.FC = () => {
             <div className="flex items-center gap-2 text-sm font-medium text-slate-800 dark:text-slate-100">
               <Container className="w-4 h-4 text-cyan-500 shrink-0" />
               <span>Docker 磁盘</span>
+              {scan?.target && <span className="text-[11px] text-slate-500 truncate" title={scan.target}>{scan.target}</span>}
               {scan?.version && (
                 <span className="text-[11px] font-mono text-slate-400">v{scan.version}</span>
               )}
@@ -183,7 +186,7 @@ export const DockerCleanerView: React.FC = () => {
               disabled={
                 isScanning ||
                 isCleaning ||
-                !scan?.daemon_running ||
+                !scan?.scan_id ||
                 selectedIds.size === 0
               }
               onClick={() => void handleClean()}
@@ -215,10 +218,18 @@ export const DockerCleanerView: React.FC = () => {
               ) : (
                 <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
               )}
-              <span>
-                已回收 <strong>{formatFileSize(summary.freedBytes)}</strong>
+              <div>
+                已统计回收 <strong>{formatFileSize(summary.freedBytes)}</strong>
                 {summary.errors.length > 0 && ` · ${summary.errors.length} 项失败`}
-              </span>
+                {summary.errors.length > 0 && (
+                  <details className="mt-1">
+                    <summary className="cursor-pointer">失败详情</summary>
+                    <ul className="mt-1 max-h-32 overflow-auto break-all">
+                      {summary.errors.map((error, index) => <li key={index}>{error}</li>)}
+                    </ul>
+                  </details>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -303,7 +314,7 @@ function ActionRow({
         type="checkbox"
         checked={selected}
         onChange={onToggle}
-        disabled={disabled}
+        disabled={disabled || empty}
         className="rounded border-slate-300 text-cyan-600 focus:ring-cyan-500"
       />
       <div className="min-w-0 flex-1">

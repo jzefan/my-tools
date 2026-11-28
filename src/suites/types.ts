@@ -2,12 +2,13 @@ import { LucideIcon } from 'lucide-react';
 
 export type SuiteId = 'docs' | 'paper' | 'cleaner' | 'netdisk' | 'typing' | 'media' | string;
 
-export type DocSubTab = 'merge' | 'convert' | 'compress' | 'watermark' | 'system';
+export type DocSubTab = 'merge' | 'convert' | 'compress' | 'watermark' | 'seal' | 'system';
 export type PaperSubTab = 'paper' | 'paper_library' | 'paper_reader' | 'paper_editor';
 export type CleanerSubTab =
   | 'cleaner_usage'
   | 'cleaner'
   | 'cleaner_uninstall'
+  | 'cleaner_optimizer'
   | 'cleaner_docker'
   | 'cleaner_wechat'
   | 'cleaner_qq'

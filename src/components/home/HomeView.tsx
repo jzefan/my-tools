@@ -11,6 +11,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { SuiteConfig, SuiteId, ActiveTabId, getEnabledSuites } from '../../suites';
 import { ONLINE_MODULES, OnlineModule } from '../../suites/online';
 import { isTauriEnvironment } from '../../services/api';
+import { isWindows } from '../../utils/platform';
 
 interface HomeViewProps {
   onEnterSuite: (suiteId: SuiteId, initialTab?: ActiveTabId) => void;
@@ -71,17 +72,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
     void openUrl(url);
   };
 
+  const windows = isWindows();
+
   return (
     <div className="flex-1 flex flex-col h-full overflow-y-auto bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 select-none">
       {/* Top Header & Window Drag Area with safe-area for macOS traffic lights */}
       <div
         className={`titlebar-drag shrink-0 border-b border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 backdrop-blur-md ${
           tabs
-            ? 'sticky top-0 z-30 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end pt-7'
-            : `flex items-center justify-between ${compact ? 'py-3 px-6' : 'pt-8 pb-3.5 pl-20 pr-6'}`
+            ? `sticky top-0 z-30 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end ${
+                windows ? 'pt-2' : 'pt-7'
+              }`
+            : `flex items-center justify-between ${
+                compact || windows ? 'py-3 px-6' : 'pt-8 pb-3.5 pl-20 pr-6'
+              }`
         }`}
       >
-        <div className={`flex items-center min-w-0 ${tabs ? 'gap-2.5 pl-20 pb-2' : 'space-x-3'}`}>
+        <div
+          className={`flex items-center min-w-0 ${
+            tabs ? `gap-2.5 pb-2 ${windows ? 'pl-5' : 'pl-20'}` : 'space-x-3'
+          }`}
+        >
           <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-indigo-600 to-violet-500 flex items-center justify-center text-white shadow-md shadow-indigo-500/20 shrink-0">
             <LayoutGrid className="w-4 h-4" />
           </div>
@@ -139,7 +150,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   </div>
 
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed line-clamp-2">
-                    {suite.id === 'docs' && 'PDF 与文档合并、格式转换、智能压缩及水印清除'}
+                    {suite.id === 'docs' && 'PDF 与文档合并、格式转换、压缩、水印与电子章'}
                     {suite.id === 'paper' && '文献研读、全文高亮批注、AI 学术问答与手稿工作台'}
                     {suite.id === 'cleaner' && '目录占用、微信与 QQ 清理、缓存与系统瘦身'}
                     {suite.id === 'netdisk' && '百度、阿里、夸克等网盘资源搜索与收藏'}

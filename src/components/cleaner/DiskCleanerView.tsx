@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import {
   CleanItem,
+  CleanSubDetail,
+  CleanExecutionRequest,
   DiskCleanScanResult,
   RiskLevel,
   CleanCategory,
@@ -28,9 +30,11 @@ import { cleanerApi } from '../../services/cleanerApi';
 import { DiskUsageView } from './DiskUsageView';
 import { AppUninstallerView } from './AppUninstallerView';
 import { DockerCleanerView } from './DockerCleanerView';
+import { SystemOptimizerView } from './SystemOptimizerView';
 import { api } from '../../services/api';
 import { formatDiskSize, formatFileSize } from '../../utils/format';
 import { confirmDialog, alertDialog } from '../../utils/dialog';
+import { isWindows, revealLabel, trashLabel } from '../../utils/platform';
 
 interface DiskCleanerViewProps {
   activeSubTab?: string;
@@ -39,6 +43,7 @@ interface DiskCleanerViewProps {
 export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }) => {
   const [scanResult, setScanResult] = useState<DiskCleanScanResult | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [watchAccess, setWatchAccess] = useState(false);
   const isScanningRef = useRef(false);
   isScanningRef.current = isScanning;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -68,7 +73,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
       // Default select safe and recommended items
       const initialSelected = new Set<string>();
       for (const item of res.items) {
-        if (item.default_selected && item.size_bytes > 0) {
+        if (item.default_selected && item.file_count > 0) {
           initialSelected.add(item.id);
         }
       }
@@ -82,11 +87,14 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
 
   const [usageVisited, setUsageVisited] = useState(activeSubTab === 'cleaner_usage');
   const [uninstallVisited, setUninstallVisited] = useState(activeSubTab === 'cleaner_uninstall');
+  const [optimizerVisited, setOptimizerVisited] = useState(activeSubTab === 'cleaner_optimizer');
   const [dockerVisited, setDockerVisited] = useState(activeSubTab === 'cleaner_docker');
   const didScanRef = useRef(false);
+  const cleaningRef = useRef(false);
   useEffect(() => {
     if (activeSubTab === 'cleaner_usage') setUsageVisited(true);
     if (activeSubTab === 'cleaner_uninstall') setUninstallVisited(true);
+    if (activeSubTab === 'cleaner_optimizer') setOptimizerVisited(true);
     if (activeSubTab === 'cleaner_docker') setDockerVisited(true);
   }, [activeSubTab]);
 
@@ -94,6 +102,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
     if (
       activeSubTab === 'cleaner_usage' ||
       activeSubTab === 'cleaner_uninstall' ||
+      activeSubTab === 'cleaner_optimizer' ||
       activeSubTab === 'cleaner_docker'
     ) {
       return;
@@ -105,7 +114,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
 
   // Automatically watch for Full Disk Access permission when permission issues exist
   useEffect(() => {
-    if (!scanResult?.has_permission_issues) return;
+    if (!watchAccess || !scanResult?.has_permission_issues) return;
 
     let isChecking = false;
     let timerId: number | null = null;
@@ -117,9 +126,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
       try {
         const hasAccess = await cleanerApi.hasFullDiskAccess();
         if (hasAccess && !cancelled) {
-          // Immediately hide "去系统设置开启" notice banner
-          setScanResult((prev) => (prev ? { ...prev, has_permission_issues: false } : prev));
-          // Automatically trigger scan after permission is enabled
+          setWatchAccess(false);
           void handleScan();
           return;
         }
@@ -151,7 +158,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [scanResult?.has_permission_issues, handleScan]);
+  }, [scanResult?.has_permission_issues, handleScan, watchAccess]);
 
   // Sync with external sub-tab from sidebar
   useEffect(() => {
@@ -182,25 +189,14 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
     });
   };
 
-  // Select all or deselect all
   const handleSelectAll = (select: boolean) => {
-    if (select && scanResult) {
-      const all = new Set(scanResult.items.filter((i) => i.size_bytes > 0).map((i) => i.id));
-      setSelectedIds(all);
-    } else {
-      setSelectedIds(new Set());
-    }
+    setSelectedIds(new Set(select ? filteredItems.filter((item) => item.file_count > 0).map((item) => item.id) : []));
   };
 
-  // Smart select (safe items only)
   const handleSelectSafeOnly = () => {
-    if (!scanResult) return;
-    const safeOnly = new Set(
-      scanResult.items
-        .filter((i) => i.risk_level === 'safe' && i.size_bytes > 0)
-        .map((i) => i.id)
-    );
-    setSelectedIds(safeOnly);
+    setSelectedIds(new Set(filteredItems
+      .filter((item) => item.default_selected && item.risk_level === 'safe')
+      .map((item) => item.id)));
   };
 
   // Toggle expand
@@ -220,95 +216,76 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
   const handleRevealInFinder = async (path: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      const targetPath = path.includes('\n') ? path.split('\n')[0].trim() : path.trim();
-      await api.revealInFinder(targetPath);
+      await api.revealInFinder(path);
     } catch (err) {
-      console.error('在访达中定位失败:', err);
+      await alertDialog(`无法定位文件：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  // Execute clean for selected items (Batch / Select all)
-  const handleExecuteClean = async () => {
-    if (selectedIds.size === 0) return;
-
-    const count = selectedIds.size;
-    const confirmMsg = `确定清理选中的 ${count} 个项目吗？清理后将无法撤销。`;
-    const confirmed = await confirmDialog(confirmMsg);
-    if (!confirmed) return;
-
-    setIsCleaning(true);
+  const executeSelection = async (
+    targets: CleanExecutionRequest['targets'],
+    message: string,
+    itemKey: string | null = null,
+  ) => {
+    if (!scanResult || cleaningRef.current || isScanningRef.current || targets.length === 0) return;
+    cleaningRef.current = true;
+    if (itemKey === null) setIsCleaning(true);
+    else setIsCleaningItem(itemKey);
     try {
+      if (!(await confirmDialog(message))) return;
       const res = await cleanerApi.executeClean({
-        item_ids: Array.from(selectedIds),
+        scan_id: scanResult.scan_id,
+        targets,
         delete_permanently: true,
       });
-
       setCleanSummary({
         freedBytes: res.freed_bytes,
         deletedFiles: res.deleted_files_count,
         errors: res.errors,
       });
-
-      // Refresh scan after cleaning
       await handleScan();
-    } catch (err: any) {
-      await alertDialog(`清理出错: ${err?.message || err}`);
+    } catch (err) {
+      await alertDialog(`清理失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsCleaning(false);
+      setIsCleaningItem(null);
+      cleaningRef.current = false;
     }
   };
 
-  // Clean single item
-  const handleCleanSingleItem = async (item: CleanItem, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (item.size_bytes === 0) return;
-
-    const confirmMsg = `确定单独清理「${item.name}」(${formatFileSize(item.size_bytes)}) 吗？清理后将无法撤销。`;
-    const confirmed = await confirmDialog(confirmMsg);
-    if (!confirmed) return;
-
-    setIsCleaningItem(item.id);
-    try {
-      const res = await cleanerApi.executeClean({
-        item_ids: [item.id],
-        delete_permanently: true,
-      });
-
-      setCleanSummary({
-        freedBytes: res.freed_bytes,
-        deletedFiles: res.deleted_files_count,
-        errors: res.errors,
-      });
-
-      await handleScan();
-    } catch (err: any) {
-      await alertDialog(`清理出错: ${err?.message || err}`);
-    } finally {
-      setIsCleaningItem(null);
-    }
+  const handleExecuteClean = () => {
+    const risky = selectedItems.filter((item) => item.risk_level !== 'safe');
+    const names = risky.length ? `
+含 ${risky.map((item) => item.name).join('、')}` : '';
+    return executeSelection(
+      selectedItems.map((item) => ({ item_id: item.id })),
+      `永久清理当前分类的 ${selectedItems.length} 个项目？${names}`,
+    );
   };
 
-  // Clean single sub-path
-  const handleCleanSinglePath = async (path: string, name: string, e: React.MouseEvent) => {
+  const handleCleanSingleItem = (item: CleanItem, e: React.MouseEvent) => {
     e.stopPropagation();
-    const confirmMsg = `确定删除「${name}」吗？清理后将无法撤销。`;
-    const confirmed = await confirmDialog(confirmMsg);
-    if (!confirmed) return;
+    return executeSelection(
+      [{ item_id: item.id }],
+      `永久删除「${item.name}」中的 ${item.file_count} 个文件？`,
+      item.id,
+    );
+  };
 
-    setIsCleaningItem(path);
+  const handleCleanSingleDetail = (item: CleanItem, detail: CleanSubDetail, e: React.MouseEvent) => {
+    e.stopPropagation();
+    return executeSelection(
+      [{ item_id: item.id, detail_id: detail.id }],
+      `永久删除「${item.name} · ${detail.name}」中的 ${detail.file_count} 个文件？`,
+      `${item.id}:${detail.id}`,
+    );
+  };
+
+  const openWindowsCleanup = async (target: 'storage' | 'recycle_bin') => {
     try {
-      const res = await cleanerApi.cleanSpecificPath(path);
-      setCleanSummary({
-        freedBytes: res.freed_bytes,
-        deletedFiles: res.deleted_files_count,
-        errors: res.errors,
-      });
-
-      await handleScan();
-    } catch (err: any) {
-      await alertDialog(`删除出错: ${err?.message || err}`);
-    } finally {
-      setIsCleaningItem(null);
+      await cleanerApi.openWindowsCleanup(target);
+    } catch (err) {
+      await alertDialog(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -329,13 +306,9 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
     });
   }, [scanResult, filterCategory]);
 
-  // Selected size sum
-  const selectedBytes = useMemo(() => {
-    if (!scanResult) return 0;
-    return scanResult.items
-      .filter((i) => selectedIds.has(i.id))
-      .reduce((acc, curr) => acc + curr.size_bytes, 0);
-  }, [scanResult, selectedIds]);
+  const selectedItems = filteredItems.filter((item) => item.file_count > 0 && selectedIds.has(item.id));
+  const selectedBytes = selectedItems.reduce((sum, item) => sum + item.size_bytes, 0);
+  const actionBusy = isScanning || isCleaning || isCleaningItem !== null;
 
   // Category Icon helper
   const renderCategoryIcon = (cat: CleanCategory) => {
@@ -398,8 +371,9 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
 
   const usageActive = activeSubTab === 'cleaner_usage';
   const uninstallActive = activeSubTab === 'cleaner_uninstall';
+  const optimizerActive = activeSubTab === 'cleaner_optimizer';
   const dockerActive = activeSubTab === 'cleaner_docker';
-  const mainCleanerActive = !usageActive && !uninstallActive && !dockerActive;
+  const mainCleanerActive = !usageActive && !uninstallActive && !optimizerActive && !dockerActive;
 
   return (
     <>
@@ -413,13 +387,18 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
           <AppUninstallerView />
         </div>
       )}
+      {optimizerVisited && (
+        <div className={optimizerActive ? 'flex h-full min-h-0 flex-1 flex-col' : 'hidden'}>
+          <SystemOptimizerView />
+        </div>
+      )}
       {dockerVisited && (
         <div className={dockerActive ? 'flex h-full min-h-0 flex-1 flex-col' : 'hidden'}>
           <DockerCleanerView />
         </div>
       )}
       {mainCleanerActive && scanResult?.supported === false && (
-        <div className="flex h-full items-center justify-center text-sm text-slate-500 dark:text-slate-400">磁盘清理暂仅支持macOS</div>
+        <div className="flex h-full items-center justify-center text-sm text-slate-500 dark:text-slate-400">磁盘清理暂仅支持 macOS 与 Windows</div>
       )}
       {mainCleanerActive && scanResult?.supported !== false && (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-slate-50/50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 select-none">
@@ -431,7 +410,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             <div className="flex items-center justify-between text-xs mb-1.5">
               <div className="flex items-center space-x-1.5 font-medium text-slate-700 dark:text-slate-200">
                 <HardDrive className="w-4 h-4 text-indigo-500" />
-                <span>系统主磁盘</span>
+                <span>{scanResult?.system_drive ? `系统盘 (${scanResult.system_drive.slice(0, 2)})` : '系统主磁盘'}</span>
               </div>
               <span className="text-slate-500 dark:text-slate-400 font-mono text-[11px]">
                 {scanResult
@@ -491,7 +470,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
 
             <button
               type="button"
-              disabled={isCleaning || isCleaningItem !== null || selectedIds.size === 0}
+              disabled={actionBusy || selectedItems.length === 0}
               onClick={handleExecuteClean}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-40"
             >
@@ -507,26 +486,28 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
           </div>
         </div>
 
-        {/* Permission Issue Notice Banner */}
+        {/* Permission Issue Notice Banner (macOS Full Disk Access) */}
         {scanResult?.has_permission_issues && (
           <div className="mt-3 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center justify-between text-xs text-amber-800 dark:text-amber-300">
             <div className="flex items-center space-x-2">
               <Lock className="w-4 h-4 text-amber-500 shrink-0" />
               <span>
-                {scanResult.full_disk_client_name
-                  ? `部分路径未能完整扫描。打开「${scanResult.full_disk_client_name}」`
-                  : '部分路径未能完整扫描，统计可能不完整。'}
+                {!isWindows() && scanResult.full_disk_client_name
+                  ? `部分目录未能读取。请授权「${scanResult.full_disk_client_name}」`
+                  : '部分目录未能读取'}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void cleanerApi.openFullDiskAccessSettings();
-              }}
-              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium shrink-0 cursor-pointer shadow-2xs"
-            >
-              去系统设置开启
-            </button>
+            {!isWindows() && scanResult.full_disk_client_name && (
+              <button
+                type="button"
+                onClick={() => {
+                  void cleanerApi.openFullDiskAccessSettings().then(setWatchAccess).catch((err) => alertDialog(String(err)));
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium shrink-0 cursor-pointer shadow-2xs"
+              >
+                去系统设置开启
+              </button>
+            )}
           </div>
         )}
 
@@ -540,8 +521,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                 ? <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 : <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />}
               <div>
-                {cleanSummary.errors.length ? '部分项目未清理，已删除文件体积' : '已删除文件体积'} <strong>{formatFileSize(cleanSummary.freedBytes)}</strong>
-                （{cleanSummary.deletedFiles} 个文件）
+                已删除 {cleanSummary.deletedFiles} 个文件 · 预计释放 <strong>{formatFileSize(cleanSummary.freedBytes)}</strong>
                 {cleanSummary.errors.length > 0 && (
                   <details className="mt-1 text-amber-700 dark:text-amber-300">
                     <summary className="cursor-pointer">{cleanSummary.errors.length} 项错误</summary>
@@ -559,6 +539,13 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             >
               关闭
             </button>
+          </div>
+        )}
+
+        {isWindows() && (filterCategory === 'all' || filterCategory === 'system_bundle' || filterCategory === 'trash') && (
+          <div className="mt-2 flex justify-end gap-3 text-xs text-slate-500">
+            <button type="button" className="hover:underline" onClick={() => void openWindowsCleanup('storage')}>Windows 存储设置</button>
+            <button type="button" className="hover:underline" onClick={() => void openWindowsCleanup('recycle_bin')}>打开回收站</button>
           </div>
         )}
 
@@ -640,7 +627,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
-              废纸篓与安装包
+              {trashLabel()}与安装包
             </button>
           </div>
 
@@ -648,6 +635,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
           <div className="flex items-center space-x-2 text-xs text-slate-500 shrink-0">
             <button
               type="button"
+              disabled={actionBusy}
               onClick={handleSelectSafeOnly}
               className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
             >
@@ -656,6 +644,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             <span>·</span>
             <button
               type="button"
+              disabled={actionBusy}
               onClick={() => handleSelectAll(true)}
               className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
             >
@@ -664,6 +653,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             <span>·</span>
             <button
               type="button"
+              disabled={actionBusy}
               onClick={() => handleSelectAll(false)}
               className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
             >
@@ -688,7 +678,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             <span className="font-medium text-slate-600 dark:text-slate-300">
               当前分类未发现可清理的垃圾文件
             </span>
-            <span className="text-[11px] text-slate-400">系统保持在优良状态</span>
+
           </div>
         )}
 
@@ -709,7 +699,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
             >
               {/* Item Summary Bar */}
               <div
-                onClick={() => handleToggleSelect(item.id)}
+                onClick={() => !actionBusy && item.file_count > 0 && handleToggleSelect(item.id)}
                 className="p-3.5 flex items-center justify-between gap-3 cursor-pointer select-none"
               >
                 {/* Left: Checkbox & Icon */}
@@ -717,6 +707,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                   <input
                     type="checkbox"
                     checked={isSelected}
+                    disabled={actionBusy || item.file_count === 0}
                     onChange={() => handleToggleSelect(item.id)}
                     onClick={(e) => e.stopPropagation()}
                     className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 dark:focus:ring-indigo-400 cursor-pointer"
@@ -732,7 +723,7 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                       </span>
                       {renderRiskBadge(item.risk_level)}
                       {item.is_permission_denied && (
-                        <span className="text-[10px] text-amber-500 font-medium">需要授权</span>
+                        <span className="text-[10px] text-amber-500 font-medium">读取不完整</span>
                       )}
                     </div>
                     <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
@@ -752,12 +743,12 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                     </div>
                   </div>
 
-                  {/* Reveal path in finder button */}
-                  {item.paths.length > 0 && (
+                  {/* Reveal path in file manager button */}
+                  {item.paths.length > 0 && !item.paths[0].startsWith('shell:') && (
                     <button
                       type="button"
                       onClick={(e) => handleRevealInFinder(item.paths[0], e)}
-                      title="在访达中显示"
+                      title={revealLabel()}
                       className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
@@ -767,9 +758,9 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                   {/* Clean single item button */}
                   <button
                     type="button"
-                    disabled={item.size_bytes === 0 || isItemBeingCleaned}
+                    disabled={actionBusy || item.file_count === 0}
                     onClick={(e) => handleCleanSingleItem(item, e)}
-                    title={item.size_bytes === 0 ? '暂无可清理内容' : `单独清理「${item.name}」`}
+                    title={item.file_count === 0 ? '暂无可清理内容' : `单独清理「${item.name}」`}
                     className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-20 disabled:cursor-not-allowed"
                   >
                     {isItemBeingCleaned ? (
@@ -811,12 +802,12 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                       : '细分目录占用'}
                   </div>
                   <div className="space-y-1 max-h-56 overflow-y-auto">
-                    {item.details.map((detail, idx) => {
-                      const isDetailBeingCleaned = isCleaningItem === detail.path;
+                    {item.details.map((detail) => {
+                      const isDetailBeingCleaned = isCleaningItem === `${item.id}:${detail.id}`;
 
                       return (
                         <div
-                          key={idx}
+                          key={detail.id}
                           className="flex items-center justify-between text-xs py-1.5 px-2 rounded-lg hover:bg-slate-100/70 dark:hover:bg-slate-800/70 group"
                         >
                           <div className="flex items-center space-x-2 min-w-0">
@@ -837,15 +828,8 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                             {/* In Finder button */}
                             <button
                               type="button"
-                              onClick={(e) =>
-                                handleRevealInFinder(
-                                  detail.paths && detail.paths.length > 0
-                                    ? detail.paths[0]
-                                    : detail.path,
-                                  e
-                                )
-                              }
-                              title="在访达中显示"
+                              onClick={(e) => handleRevealInFinder(detail.path, e)}
+                              title={revealLabel()}
                               className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-indigo-600 rounded transition-all cursor-pointer"
                             >
                               <FolderOpen className="w-3 h-3" />
@@ -854,8 +838,8 @@ export const DiskCleanerView: React.FC<DiskCleanerViewProps> = ({ activeSubTab }
                             {/* Delete single sub-item button */}
                             <button
                               type="button"
-                              disabled={isDetailBeingCleaned}
-                              onClick={(e) => handleCleanSinglePath(detail.path, detail.name, e)}
+                              disabled={actionBusy}
+                              onClick={(e) => handleCleanSingleDetail(item, detail, e)}
                               title={`删除「${detail.name}」`}
                               className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-600 rounded transition-all cursor-pointer disabled:opacity-40"
                             >

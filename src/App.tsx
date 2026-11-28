@@ -32,6 +32,9 @@ const CompressView = lazy(() =>
 const WatermarkView = lazy(() =>
   import('./components/WatermarkView').then((m) => ({ default: m.WatermarkView }))
 );
+const SealView = lazy(() =>
+  import('./components/SealView').then((m) => ({ default: m.SealView }))
+);
 const SystemView = lazy(() =>
   import('./components/SystemView').then((m) => ({ default: m.SystemView }))
 );
@@ -463,6 +466,20 @@ export function App() {
                   <WatermarkView
                     key={launchContext?.initial_paths?.[0] || 'default_watermark'}
                     initialFile={launchContext?.initial_paths?.[0]}
+                  />
+                </TabErrorBoundary>
+              </div>
+
+              <div
+                className={`h-full flex flex-col flex-1 ${
+                  isDocsActive && docsTab === 'seal' ? '' : 'hidden'
+                }`}
+              >
+                <TabErrorBoundary tabName="电子章">
+                  <SealView
+                    key={launchContext?.initial_paths?.[0] || 'default_seal'}
+                    initialFile={launchContext?.initial_paths?.[0]}
+                    isActive={isDocsActive && docsTab === 'seal'}
                   />
                 </TabErrorBoundary>
               </div>

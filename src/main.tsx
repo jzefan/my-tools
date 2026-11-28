@@ -1,6 +1,9 @@
 import React, { Component, ErrorInfo, ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { applyPlatformAttribute } from "./utils/platform";
+
+applyPlatformAttribute();
 
 interface Props {
   children: ReactNode;

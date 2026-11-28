@@ -305,6 +305,91 @@ pub fn convert_image_to_pdf(image_path: &Path, output_pdf: &Path) -> Result<(), 
     Ok(())
 }
 
+pub fn images_to_pdf(image_paths: &[PathBuf], output_pdf: &Path, dpi: u32) -> Result<(), String> {
+    if image_paths.is_empty() {
+        return Err("没有可转换的图片".to_string());
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = (doc.max_id + 1, 0);
+    doc.max_id += 1;
+    let mut page_ids = Vec::new();
+
+    let dpi_f = if dpi == 0 { 150.0 } else { dpi as f32 };
+
+    for image_path in image_paths {
+        let img = image::open(image_path).map_err(|e| format!("无法加载图片 [{}]: {}", image_path.display(), e))?;
+        let img_rgb = img.to_rgb8();
+        let (width, height) = img.dimensions();
+
+        let page_w = (width as f32) * 72.0 / dpi_f;
+        let page_h = (height as f32) * 72.0 / dpi_f;
+
+        let raw_bytes = img_rgb.into_raw();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw_bytes).map_err(|e| e.to_string())?;
+        let compressed_data = encoder.finish().map_err(|e| e.to_string())?;
+
+        let mut img_dict = Dictionary::new();
+        img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        img_dict.set("Width", Object::Integer(width as i64));
+        img_dict.set("Height", Object::Integer(height as i64));
+        img_dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        img_dict.set("BitsPerComponent", Object::Integer(8));
+        img_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+
+        let img_stream = Stream::new(img_dict, compressed_data);
+        let img_id = doc.add_object(Object::Stream(img_stream));
+
+        let content_ops = format!(
+            "q\n{:.3} 0 0 {:.3} 0 0 cm\n/Im0 Do\nQ\n",
+            page_w, page_h
+        );
+        let content_stream = Stream::new(Dictionary::new(), content_ops.into_bytes());
+        let content_id = doc.add_object(Object::Stream(content_stream));
+
+        let mut xobject_dict = Dictionary::new();
+        xobject_dict.set("Im0", Object::Reference(img_id));
+        let mut resources_dict = Dictionary::new();
+        resources_dict.set("XObject", Object::Dictionary(xobject_dict));
+
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", Object::Name(b"Page".to_vec()));
+        page_dict.set("Parent", Object::Reference(pages_id));
+        page_dict.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(page_w),
+                Object::Real(page_h),
+            ]),
+        );
+        page_dict.set("Resources", Object::Dictionary(resources_dict));
+        page_dict.set("Contents", Object::Reference(content_id));
+
+        let page_id = doc.add_object(Object::Dictionary(page_dict));
+        page_ids.push(Object::Reference(page_id));
+    }
+
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_dict.set("Count", Object::Integer(page_ids.len() as i64));
+    pages_dict.set("Kids", Object::Array(page_ids));
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+    let catalog_id = (doc.max_id + 1, 0);
+    doc.max_id += 1;
+    let mut catalog_dict = Dictionary::new();
+    catalog_dict.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog_dict.set("Pages", Object::Reference(pages_id));
+    doc.objects.insert(catalog_id, Object::Dictionary(catalog_dict));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    doc.save(output_pdf).map_err(|e| format!("保存 PDF 失败: {}", e))?;
+    Ok(())
+}
+
 pub fn convert_word_to_pdf(doc_path: &Path, output_pdf: &Path) -> Result<(), String> {
     crate::pdf_convert::convert_single_word_to_pdf(doc_path, output_pdf).map(|_| ())
 }

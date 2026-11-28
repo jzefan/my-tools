@@ -224,7 +224,7 @@ fn detect_convert_engines() -> ConvertEngineStatus {
     let word_available = Command::new("powershell")
         .args([
             "-NoProfile", "-NonInteractive", "-Command",
-            "if (Test-Path 'Registry::HKEY_CLASSES_ROOT\\Word.Application\\CLSID') { exit 0 } else { exit 1 }",
+            "if (Test-Path 'Registry::HKEY_CLASSES_ROOT\\Word.Application\\CLSID' -or Test-Path 'Registry::HKEY_CLASSES_ROOT\\Kwps.Application\\CLSID' -or Test-Path 'Registry::HKEY_CLASSES_ROOT\\Wps.Application\\CLSID') { exit 0 } else { exit 1 }",
         ])
         .bounded_output_timeout(std::time::Duration::from_secs(5))
         .map(|o| o.status.success())
@@ -278,7 +278,11 @@ pub fn resolve_item_output_path(
             "pdf" => "pdf".to_string(),
             "auto" | "" => {
                 if ext == "pdf" {
-                    "docx".to_string()
+                    if item.rasterize_pdf.unwrap_or(false) {
+                        "pdf".to_string()
+                    } else {
+                        "docx".to_string()
+                    }
                 } else if ext == "docx" || ext == "doc" {
                     "pdf".to_string()
                 } else {
@@ -375,7 +379,11 @@ pub fn convert_documents(request: ConvertRequest) -> Result<ConvertResult, Strin
                 "pdf" => "pdf".to_string(),
                 "auto" | "" => {
                     if ext == "pdf" {
-                        "docx".to_string()
+                        if item.rasterize_pdf.unwrap_or(false) {
+                            "pdf".to_string()
+                        } else {
+                            "docx".to_string()
+                        }
                     } else if ext == "docx" || ext == "doc" {
                         "pdf".to_string()
                     } else {
@@ -454,7 +462,17 @@ pub fn convert_documents(request: ConvertRequest) -> Result<ConvertResult, Strin
                 &mut local_pdf_pages,
             )
         } else if target_ext == "pdf" {
-            convert_single_word_to_pdf_with_options(input_path, &output_path, item_overwrite)
+            if item.rasterize_pdf.unwrap_or(false) {
+                convert_to_rasterized_pdf(
+                    input_path,
+                    &output_path,
+                    item.dpi.unwrap_or(150),
+                    item.page_range.as_deref(),
+                    item_overwrite,
+                )
+            } else {
+                convert_single_word_to_pdf_with_options(input_path, &output_path, item_overwrite)
+            }
         } else {
             Err(format!("不支持的目标格式: {}", target_ext))
         };
@@ -593,6 +611,42 @@ pub fn save_local_pdf_word(output_path: &Path, bytes: &[u8], overwrite: bool) ->
     Ok(bytes.len() as u64)
 }
 
+pub fn save_local_word_pdf(output_path: &Path, bytes: &[u8], overwrite: bool) -> Result<u64, String> {
+    if !output_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+        return Err("PDF 输出文件须使用 .pdf 扩展名".to_string());
+    }
+    if output_path.exists() && !overwrite {
+        return Err("目标文件已存在，请选择其他文件名".to_string());
+    }
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录: {}", e))?;
+    let staging = parent.join(format!(
+        ".doc-tools-{}-{}.pdf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| format!("无法创建 PDF 文件：{}", e))?;
+    let _cleanup = StagingCleanup(staging.clone());
+    std::io::Write::write_all(&mut file, bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("无法写入 PDF 文件：{}", e))?;
+    drop(file);
+    let pdf = Document::load(&staging).map_err(|e| format!("无效 PDF: {}", e))?;
+    if pdf.get_pages().is_empty() {
+        return Err("转换结果没有页面".to_string());
+    }
+    publish_target(&staging, output_path, overwrite)
+        .map_err(|e| format!("无法保存 PDF 文件：{}", e))?;
+    Ok(bytes.len() as u64)
+}
+
 pub fn convert_single_pdf_to_word_with_options(
     input_path: &Path,
     output_path: &Path,
@@ -611,6 +665,40 @@ pub fn convert_single_pdf_to_word(
     convert_single_pdf_to_word_with_options(input_path, output_path, page_range, false)
 }
 
+fn docx_has_cjk(path: &Path) -> bool {
+    if let Ok(file) = File::open(path) {
+        if let Ok(mut archive) = zip::ZipArchive::new(file) {
+            if let Ok(mut doc_xml) = archive.by_name("word/document.xml") {
+                let mut content = String::new();
+                if doc_xml.read_to_string(&mut content).is_ok() {
+                    return content.chars().any(|c| ('\u{4e00}'..='\u{9fa5}').contains(&c));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn pdf_has_cjk_font(doc: &Document) -> bool {
+    let cjk_keywords = [
+        "song", "hei", "kai", "fang", "ming", "sc", "tc", "cjk", "chinese",
+        "pingfang", "yahei", "wenquanyi", "noto", "zen", "sim", "kaiti", "fangsong",
+    ];
+    for (_, object) in doc.objects.iter() {
+        if let Ok(dict) = object.as_dict() {
+            if dict.get(b"Type").and_then(|t| t.as_name()).unwrap_or(b"") == b"Font" {
+                if let Ok(base_font) = dict.get(b"BaseFont").and_then(|bf| bf.as_name()) {
+                    let font_name = String::from_utf8_lossy(base_font).to_lowercase();
+                    if cjk_keywords.iter().any(|&kw| font_name.contains(kw)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Convert a single Word file (.docx or .doc) to PDF (.pdf) with options
 pub fn convert_single_word_to_pdf_with_options(
     input_path: &Path,
@@ -623,17 +711,35 @@ pub fn convert_single_word_to_pdf_with_options(
     let staging = parent.join(format!(".doc-tools-{}-{}.pdf", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
     let _cleanup = StagingCleanup(staging.clone());
-    let mut engines: Vec<fn(&Path, &Path) -> Result<String, String>> = vec![convert_word_to_pdf_soffice];
+
+    let mut engines: Vec<fn(&Path, &Path) -> Result<String, String>> = Vec::new();
     #[cfg(target_os = "macos")]
-    engines.push(convert_word_to_pdf_pages);
-    engines.push(convert_word_to_pdf_msword);
+    {
+        engines.push(convert_word_to_pdf_msword);
+        engines.push(convert_word_to_pdf_soffice);
+        engines.push(convert_word_to_pdf_pages);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        engines.push(convert_word_to_pdf_msword);
+        engines.push(convert_word_to_pdf_soffice);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        engines.push(convert_word_to_pdf_soffice);
+    }
     engines.push(convert_word_to_pdf_docx2pdf);
+
+    let is_cjk = docx_has_cjk(input_path);
     let mut errors = Vec::new();
     for engine in engines {
         let _ = fs::remove_file(&staging);
         match engine(input_path, &staging).and_then(|name| {
             let pdf = Document::load(&staging).map_err(|e| format!("无效 PDF: {}", e))?;
             if pdf.get_pages().is_empty() { return Err("转换结果没有页面".to_string()); }
+            if is_cjk && !pdf_has_cjk_font(&pdf) {
+                return Err("转换结果缺少中文字体支持，可能产生乱码".to_string());
+            }
             publish_target(&staging, output_path, overwrite).map_err(|e| format!("无法保存文件（目标可能已存在）: {}", e))?;
             Ok(name)
         }) {
@@ -648,6 +754,93 @@ pub fn convert_single_word_to_pdf_with_options(
 /// Convert a single Word file (.docx or .doc) to PDF (.pdf)
 pub fn convert_single_word_to_pdf(input_path: &Path, output_path: &Path) -> Result<String, String> {
     convert_single_word_to_pdf_with_options(input_path, output_path, false)
+}
+
+/// Convert a document (Word or PDF) to an image-based (rasterized) PDF where each page is an image
+pub fn convert_to_rasterized_pdf(
+    input_path: &Path,
+    output_path: &Path,
+    dpi: u32,
+    page_range: Option<&str>,
+    overwrite: bool,
+) -> Result<String, String> {
+    if output_path.exists() && !overwrite {
+        return Err("目标文件已存在，请选择其他文件名".to_string());
+    }
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let staging = parent.join(format!(
+        ".doc-tools-{}-{}.pdf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _cleanup = StagingCleanup(staging.clone());
+
+    let temp_dir = TemporaryDirectory::create()?;
+    let ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let pdf_source: PathBuf = if ext == "docx" || ext == "doc" {
+        let intermediate_pdf = temp_dir.0.join("intermediate.pdf");
+        convert_single_word_to_pdf_with_options(input_path, &intermediate_pdf, true)?;
+        intermediate_pdf
+    } else if ext == "pdf" {
+        input_path.to_path_buf()
+    } else {
+        return Err(format!("不支持转换为 PDF 的文件格式: {}", ext));
+    };
+
+    let img_dir = temp_dir.0.join("images");
+    fs::create_dir_all(&img_dir).map_err(|e| e.to_string())?;
+
+    let (engine, count, _) = convert_single_pdf_to_images(
+        &pdf_source,
+        &img_dir,
+        "png",
+        dpi,
+        page_range,
+    )?;
+
+    if count == 0 {
+        return Err("未生成任何页面图片".to_string());
+    }
+
+    let mut image_files: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&img_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("jpg")
+                })
+            {
+                image_files.push(path);
+            }
+        }
+    }
+    image_files.sort();
+
+    if image_files.is_empty() {
+        return Err("未找到页面图片".to_string());
+    }
+
+    crate::pdf_merge::images_to_pdf(&image_files, &staging, dpi)?;
+
+    let pdf = Document::load(&staging).map_err(|e| format!("无效 PDF: {}", e))?;
+    if pdf.get_pages().is_empty() {
+        return Err("转换结果没有页面".to_string());
+    }
+
+    publish_target(&staging, output_path, overwrite)
+        .map_err(|e| format!("无法保存文件（目标可能已存在）: {}", e))?;
+
+    Ok(format!("图片型 PDF（{}，共 {} 页）", engine, count))
 }
 
 // =========================================================================
@@ -1307,13 +1500,389 @@ source.close()
     }
 }
 
+fn prepare_fontconfig_for_soffice(temp_dir: &Path) -> Option<PathBuf> {
+    let conf_path = temp_dir.join("fonts.conf");
+    // Use mode="append" (fallback) rather than mode="assign" so that if authentic
+    // Windows CJK fonts (SimSun/SimHei/KaiTi/FangSong/Microsoft YaHei) are installed,
+    // they are preserved with exact line metrics instead of being unconditionally
+    // replaced by taller macOS fonts (Songti SC / PingFang SC) that cause page overflow.
+    let xml = r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <include ignore_missing="yes">/opt/homebrew/etc/fonts/fonts.conf</include>
+  <include ignore_missing="yes">/usr/local/etc/fonts/fonts.conf</include>
+  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+  <dir>/System/Library/Fonts</dir>
+  <dir>/System/Library/Fonts/Supplemental</dir>
+  <dir>/Library/Fonts</dir>
+  <dir>~/Library/Fonts</dir>
+  <dir>/usr/share/fonts</dir>
+  <dir>/usr/local/share/fonts</dir>
+  <dir>~/.fonts</dir>
+  <dir>~/.local/share/fonts</dir>
+  <match target="pattern">
+    <test qual="any" name="family"><string>宋体</string></test>
+    <edit name="family" mode="append" binding="same"><string>SimSun</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>Songti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>SimSun</string></test>
+    <edit name="family" mode="append" binding="weak"><string>Songti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>黑体</string></test>
+    <edit name="family" mode="append" binding="same"><string>SimHei</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>Heiti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>SimHei</string></test>
+    <edit name="family" mode="append" binding="weak"><string>Heiti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>微软雅黑</string></test>
+    <edit name="family" mode="append" binding="same"><string>Microsoft YaHei</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>PingFang SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>Microsoft YaHei</string></test>
+    <edit name="family" mode="append" binding="weak"><string>PingFang SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>楷体</string></test>
+    <edit name="family" mode="append" binding="same"><string>KaiTi</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>Kaiti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>楷体_GB2312</string></test>
+    <edit name="family" mode="append" binding="same"><string>KaiTi_GB2312</string></edit>
+    <edit name="family" mode="append" binding="same"><string>KaiTi</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>Kaiti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>KaiTi</string></test>
+    <edit name="family" mode="append" binding="weak"><string>Kaiti SC</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>仿宋</string></test>
+    <edit name="family" mode="append" binding="same"><string>FangSong</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>STFangsong</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>仿宋_GB2312</string></test>
+    <edit name="family" mode="append" binding="same"><string>FangSong_GB2312</string></edit>
+    <edit name="family" mode="append" binding="same"><string>FangSong</string></edit>
+    <edit name="family" mode="append" binding="weak"><string>STFangsong</string></edit>
+  </match>
+  <match target="pattern">
+    <test qual="any" name="family"><string>FangSong</string></test>
+    <edit name="family" mode="append" binding="weak"><string>STFangsong</string></edit>
+  </match>
+</fontconfig>"#;
+    if fs::write(&conf_path, xml).is_ok() {
+        Some(conf_path)
+    } else {
+        None
+    }
+}
+
+fn has_windows_simsun_font() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/Library/Fonts"),
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/System/Library/Fonts/Supplemental"),
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join("Library/Fonts"));
+            dirs.push(home.join(".fonts"));
+            dirs.push(home.join(".local/share/fonts"));
+        }
+        for dir in dirs {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name == "simsun.ttc" || name == "simsun.ttf" || name == "simsunb.ttf" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn extract_doc_grid_line_pitch(doc_xml: &str) -> u32 {
+    let pitch_re = regex::Regex::new(r#"<w:docGrid\b[^>]*\bw:linePitch="(\d+)""#).unwrap();
+    pitch_re
+        .captures(doc_xml)
+        .and_then(|caps| caps[1].parse::<u32>().ok())
+        .filter(|&val| val > 0)
+        .unwrap_or(312)
+}
+
+fn convert_line_unit_attr(tag: &str, lines_attr: &str, twips_attr: &str, line_pitch: u32) -> String {
+    let lines_re = regex::Regex::new(&format!(r#"\s*\b{}="(\d+)""#, lines_attr)).unwrap();
+    let Some(caps) = lines_re.captures(tag) else {
+        return tag.to_string();
+    };
+    let lines_val: u32 = caps[1].parse().unwrap_or(0);
+    let twips_re = regex::Regex::new(&format!(r#"\b{}="(\d+)""#, twips_attr)).unwrap();
+    if let Some(twip_caps) = twips_re.captures(tag) {
+        let existing_twips: u32 = twip_caps[1].parse().unwrap_or(0);
+        if existing_twips > 0 || lines_val == 0 {
+            // Word already precomputed a non-zero twip value in w:before / w:after;
+            // strip w:beforeLines / w:afterLines so LibreOffice uses the exact twips.
+            return lines_re.replace(tag, "").into_owned();
+        }
+        // WPS often writes `w:before="0" w:beforeLines="50"` where `beforeLines` takes
+        // precedence (ECMA-376 §17.3.1.33). Materialize the exact twips and strip `*Lines`.
+        let twips = ((lines_val as f64) * (line_pitch as f64) / 100.0).round() as u32;
+        let without_lines = lines_re.replace(tag, "").into_owned();
+        return twips_re
+            .replace(&without_lines, format!("{}=\"{}\"", twips_attr, twips))
+            .into_owned();
+    }
+    let twips = ((lines_val as f64) * (line_pitch as f64) / 100.0).round() as u32;
+    lines_re
+        .replace(tag, format!(" {}=\"{}\"", twips_attr, twips))
+        .into_owned()
+}
+
+fn normalize_styles_doc_defaults(xml: &str) -> String {
+    if xml.contains("<w:pPrDefault/>") {
+        return xml.replacen(
+            "<w:pPrDefault/>",
+            "<w:pPrDefault><w:pPr><w:spacing w:line=\"195\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault>",
+            1,
+        );
+    }
+    let ppr_default_re = regex::Regex::new(r"(?s)<w:pPrDefault>.*?</w:pPrDefault>").unwrap();
+    let spacing_re = regex::Regex::new(r"<w:spacing\b[^>]*/>").unwrap();
+    ppr_default_re
+        .replace(xml, |caps: &regex::Captures| {
+            let block = &caps[0];
+            if let Some(m) = spacing_re.find(block) {
+                let sp = m.as_str();
+                if sp.contains("w:line=") {
+                    return block.to_string();
+                }
+                let updated_sp = format!("{} w:line=\"195\" w:lineRule=\"auto\"/>", &sp[..sp.len() - 2]);
+                return format!("{}{}{}", &block[..m.start()], updated_sp, &block[m.end()..]);
+            }
+            if block.contains("<w:pPr/>") {
+                return block.replacen("<w:pPr/>", "<w:pPr><w:spacing w:line=\"195\" w:lineRule=\"auto\"/></w:pPr>", 1);
+            }
+            if block.contains("<w:pPr>") {
+                return block.replacen("<w:pPr>", "<w:pPr><w:spacing w:line=\"195\" w:lineRule=\"auto\"/>", 1);
+            }
+            block.to_string()
+        })
+        .into_owned()
+}
+
+/// Normalize CJK document grid, paragraph before/after line-unit spacing, and proportional
+/// line spacing in OOXML before passing a temporary .docx copy to LibreOffice.
+///
+/// When authentic Windows SimSun is absent (e.g. macOS falling back to Songti SC, whose
+/// hhea line height is 1.40 em vs Windows SimSun ~1.14 em -> ratio 1.14 / 1.40 = 0.814):
+/// 1. `<w:docGrid w:type="lines"|"linesAndChars">` is switched to `default` to prevent
+///    LibreOffice from snapping lines to extra grid rows.
+/// 2. `w:beforeLines` / `w:afterLines` are materialized into exact `w:before` / `w:after`
+///    twips using the document's original `w:linePitch` (preserving non-zero Word twips,
+///    and replacing WPS's `w:before="0" w:beforeLines="50"` placeholders).
+/// 3. Proportional line spacing (`w:lineRule="auto"` or omitted `w:lineRule`) is scaled by
+///    0.81 (floor 195 = 0.8125x) so 1.3x (312 -> 253) matches SimSun's 1.3x vertical height
+///    within ~0.5%, and `styles.xml` `docDefaults` receives `w:line="195"` if omitted.
+///    `exact` and `atLeast` stay untouched.
+fn normalize_ooxml_cjk_spacing(xml: &str, line_pitch: u32, is_styles: bool, scale_auto_line: bool) -> String {
+    if !scale_auto_line {
+        return xml.to_string();
+    }
+    let doc_grid_re = regex::Regex::new(r#"(<w:docGrid\b[^>]*?)\bw:type="(?:lines|linesAndChars)""#).unwrap();
+    let after_grid = doc_grid_re.replace_all(xml, "${1}w:type=\"default\"");
+    let spacing_re = regex::Regex::new(r#"<w:spacing\b[^>]*/>"#).unwrap();
+    let line_re = regex::Regex::new(r#"\bw:line="(\d+)""#).unwrap();
+    let after_spacing = spacing_re
+        .replace_all(&after_grid, |caps: &regex::Captures| {
+            let tag = convert_line_unit_attr(&caps[0], "w:beforeLines", "w:before", line_pitch);
+            let tag = convert_line_unit_attr(&tag, "w:afterLines", "w:after", line_pitch);
+            if tag.contains("w:lineRule=\"exact\"") || tag.contains("w:lineRule=\"atLeast\"") {
+                return tag;
+            }
+            line_re
+                .replace(&tag, |line_caps: &regex::Captures| {
+                    let val: u32 = line_caps[1].parse().unwrap_or(0);
+                    if val == 0 {
+                        return line_caps[0].to_string();
+                    }
+                    let scaled = ((val as f64) * 0.81).round() as u32;
+                    let clamped = scaled.max(val.min(195));
+                    format!("w:line=\"{}\"", clamped)
+                })
+                .into_owned()
+        })
+        .into_owned();
+    if is_styles {
+        normalize_styles_doc_defaults(&after_spacing)
+    } else {
+        after_spacing
+    }
+}
+
+fn extra_font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // 1. App-bundled fonts (e.g. Tauri resources/fonts next to executable or in .app/Contents/Resources/fonts)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.join("resources/fonts"));
+            dirs.push(exe_dir.join("fonts"));
+            if let Some(contents_dir) = exe_dir.parent() {
+                dirs.push(contents_dir.join("Resources/fonts"));
+                dirs.push(contents_dir.join("Resources/resources/fonts"));
+            }
+        }
+    }
+    // 2. Private font bundles from locally installed Office suites (zero user setup)
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/Applications/Microsoft Word.app/Contents/Resources/DFonts"));
+        dirs.push(PathBuf::from("/Applications/wpsoffice.app/Contents/Resources/office6/mui/zh_CN/resource/fonts"));
+        dirs.push(PathBuf::from("/Applications/wpsoffice.app/Contents/Resources/office6/fonts"));
+        dirs.push(PathBuf::from("/Applications/wpsoffice.app/Contents/Resources/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join("Library/Containers/com.kingsoft.wpsoffice.mac/Data/Library/Application Support/Kingsoft/office6/fonts"));
+        }
+    }
+    dirs
+}
+
+/// Stage app-bundled and locally installed Office fonts into LibreOffice's isolated
+/// `<UserInstallation>/user/fonts` directory so LibreOffice loads them automatically
+/// (including via CoreText on macOS) without requiring users to install system fonts.
+/// Returns true if a SimSun font file was staged.
+fn stage_fonts_from_dirs(profile_dir: &Path, source_dirs: &[PathBuf]) -> bool {
+    let target_dir = profile_dir.join("user/fonts");
+    let mut created_dir = false;
+    let mut has_simsun = false;
+    let mut seen_names = std::collections::HashSet::new();
+
+    for dir in source_dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("ttf")
+                    || e.eq_ignore_ascii_case("ttc")
+                    || e.eq_ignore_ascii_case("otf")
+            });
+            if !ext_ok {
+                continue;
+            }
+            let Some(file_name) = path.file_name() else { continue; };
+            let lower = file_name.to_string_lossy().to_ascii_lowercase();
+            if !seen_names.insert(lower.clone()) {
+                continue;
+            }
+            if !created_dir {
+                if fs::create_dir_all(&target_dir).is_err() {
+                    return false;
+                }
+                created_dir = true;
+            }
+            let dest = target_dir.join(file_name);
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&path, &dest).is_ok();
+            #[cfg(not(unix))]
+            let linked = false;
+            let ok = linked || fs::copy(&path, &dest).is_ok();
+            if ok && (lower == "simsun.ttc" || lower == "simsun.ttf" || lower == "simsunb.ttf") {
+                has_simsun = true;
+            }
+        }
+    }
+    has_simsun
+}
+
+fn prepare_docx_for_soffice(input_path: &Path, temp_dir: &Path, has_simsun: bool) -> Option<PathBuf> {
+    use std::io::Write;
+
+    if !input_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx")) {
+        return None;
+    }
+    if !docx_has_cjk(input_path) || has_simsun {
+        return None;
+    }
+    let file_name = input_path.file_name()?;
+    let normalized_dir = temp_dir.join("normalized");
+    fs::create_dir_all(&normalized_dir).ok()?;
+    let normalized_path = normalized_dir.join(file_name);
+
+    let input_file = File::open(input_path).ok()?;
+    let mut archive = zip::ZipArchive::new(input_file).ok()?;
+    let line_pitch = archive
+        .by_name("word/document.xml")
+        .ok()
+        .and_then(|mut doc_entry| {
+            let mut content = String::new();
+            doc_entry.read_to_string(&mut content).ok().map(|_| extract_doc_grid_line_pitch(&content))
+        })
+        .unwrap_or(312);
+
+    let output_file = File::create(&normalized_path).ok()?;
+    let mut writer = zip::ZipWriter::new(output_file);
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).ok()?;
+        let name = entry.name().ok()?.to_string();
+        let options = zip::write::SimpleFileOptions::default().compression_method(entry.compression());
+        if entry.is_dir() {
+            writer.add_directory(name, options).ok()?;
+            continue;
+        }
+        writer.start_file(&name, options).ok()?;
+        if name == "word/document.xml" || name == "word/styles.xml" {
+            let mut xml = String::new();
+            if entry.read_to_string(&mut xml).is_ok() {
+                let normalized = normalize_ooxml_cjk_spacing(&xml, line_pitch, name == "word/styles.xml", true);
+                writer.write_all(normalized.as_bytes()).ok()?;
+                continue;
+            }
+        }
+        std::io::copy(&mut entry, &mut writer).ok()?;
+    }
+    writer.finish().ok()?;
+    Some(normalized_path)
+}
+
 fn convert_word_to_pdf_soffice(input_path: &Path, output_path: &Path) -> Result<String, String> {
     let soffice = get_soffice_cmd().ok_or_else(|| "未找到 LibreOffice/soffice".to_string())?;
     let temporary = TemporaryDirectory::create()?;
     let parent_dir = &temporary.0;
-    let profile = format!("-env:UserInstallation={}", office_profile_url(&parent_dir.join("profile")));
+    let profile_dir = parent_dir.join("profile");
+    let staged_simsun = stage_fonts_from_dirs(&profile_dir, &extra_font_search_dirs());
+    let has_simsun = has_windows_simsun_font() || staged_simsun;
+    let profile = format!("-env:UserInstallation={}", office_profile_url(&profile_dir));
+    let effective_input = prepare_docx_for_soffice(input_path, parent_dir, has_simsun)
+        .unwrap_or_else(|| input_path.to_path_buf());
 
-    let output = Command::new(&soffice)
+    let mut command = Command::new(&soffice);
+    if let Some(fc_conf) = prepare_fontconfig_for_soffice(parent_dir) {
+        command.env("FONTCONFIG_FILE", fc_conf);
+    }
+
+    let output = command
         .args([
             &profile,
             "--headless",
@@ -1321,13 +1890,13 @@ fn convert_word_to_pdf_soffice(input_path: &Path, output_path: &Path) -> Result<
             "pdf:writer_pdf_Export",
             "--outdir",
             &parent_dir.to_string_lossy(),
-            &input_path.to_string_lossy(),
+            &effective_input.to_string_lossy(),
         ])
         .bounded_output()
         .map_err(|e| format!("执行 soffice 失败: {}", e))?;
 
     if output.status.success() {
-        let stem = input_path.file_stem().unwrap().to_string_lossy();
+        let stem = effective_input.file_stem().unwrap().to_string_lossy();
         let generated_pdf = parent_dir.join(format!("{}.pdf", stem));
         if generated_pdf.exists() {
             if generated_pdf != output_path {
@@ -1381,7 +1950,15 @@ $word = $null
 $document = $null
 $failed = $false
 try {
-    $word = New-Object -ComObject Word.Application
+    try {
+        $word = New-Object -ComObject Word.Application
+    } catch {
+        try {
+            $word = New-Object -ComObject Kwps.Application
+        } catch {
+            $word = New-Object -ComObject Wps.Application
+        }
+    }
     $word.Visible = $false
     $word.DisplayAlerts = 0
     $document = $word.Documents.Open($env:DOC_TOOLS_WORD_INPUT, $false, $true)
@@ -1398,20 +1975,32 @@ exit 0
 "#
 }
 
-fn convert_word_to_pdf_msword(input_path: &Path, output_path: &Path) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            r#"
+#[cfg(any(target_os = "macos", test))]
+fn macos_word_export_script(input_path: &Path, output_path: &Path) -> String {
+    let escaped_in = input_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_out = output_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"
+set inFile to POSIX file "{}"
+set outPath to (POSIX file "{}") as text
 tell application "Microsoft Word"
-    set doc to open file name "{}"
-    save as doc file name "{}" file format format PDF
+    open inFile
+    set doc to active document
+    save as doc file name outPath file format format PDF
     close doc saving no
 end tell
 "#,
-            input_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""),
-            output_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
-        );
+        escaped_in, escaped_out
+    )
+}
+
+fn convert_word_to_pdf_msword(input_path: &Path, output_path: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !Path::new("/Applications/Microsoft Word.app").exists() {
+            return Err("Microsoft Word 未安装".to_string());
+        }
+        let script = macos_word_export_script(input_path, output_path);
 
         let output = Command::new("osascript")
             .args(["-e", &script])
@@ -1421,7 +2010,12 @@ end tell
         if output.status.success() && output_path.exists() {
             return Ok("Microsoft Word 官方排版引擎".to_string());
         }
-        return Err("Microsoft Word 未安装或导出失败".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            return Err("Microsoft Word 导出失败".to_string());
+        }
+        return Err(format!("Microsoft Word 导出失败: {}", detail));
     }
 
     #[cfg(target_os = "windows")]
@@ -2002,6 +2596,7 @@ mod conversion_range_tests {
                 page_range: None,
                 dpi: None,
                 overwrite: None,
+                rasterize_pdf: None,
             }],
             default_output_dir: None,
             overwrite: None,
@@ -2042,5 +2637,84 @@ mod conversion_range_tests {
         assert_eq!(save_local_pdf_word(&target, &bytes, true).unwrap(), bytes.len() as u64);
         assert_eq!(fs::read(&target).unwrap(), bytes);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn images_to_pdf_creates_exact_rasterized_pdf() {
+        let temp = TemporaryDirectory::create().unwrap();
+        let img_path = temp.0.join("page1.png");
+        let img = image::RgbImage::new(300, 400);
+        img.save(&img_path).unwrap();
+
+        let out_pdf = temp.0.join("out.pdf");
+        assert!(crate::pdf_merge::images_to_pdf(&[img_path], &out_pdf, 150).is_ok());
+
+        let doc = Document::load(&out_pdf).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+    }
+
+    #[test]
+    fn soffice_fontconfig_uses_fallback_and_macos_word_script_uses_posix_file() {
+        let temp = TemporaryDirectory::create().unwrap();
+        let conf = prepare_fontconfig_for_soffice(&temp.0).expect("fonts.conf created");
+        let xml = fs::read_to_string(conf).unwrap();
+        assert!(!xml.contains("mode=\"assign\""));
+        assert!(xml.contains("mode=\"append\""));
+        assert!(xml.contains("<string>SimSun</string>"));
+        assert!(xml.contains("<string>FangSong_GB2312</string>"));
+
+        let script = macos_word_export_script(Path::new("/tmp/a.docx"), Path::new("/tmp/a.pdf"));
+        assert!(script.contains("POSIX file \"/tmp/a.docx\""));
+        assert!(script.contains("set doc to active document"));
+        assert!(script.contains("file format format PDF"));
+    }
+
+    #[test]
+    fn soffice_docx_normalization_fixes_docgrid_and_proportional_line_spacing() {
+        let sample = r#"<w:document><w:body><w:p><w:pPr><w:spacing w:beforeLines="50" w:before="156" w:afterLines="100" w:line="312" w:lineRule="auto"/></w:pPr></w:p><w:p><w:pPr><w:spacing w:before="0" w:beforeLines="50" w:after="0" w:afterLines="50" w:line="312"/></w:pPr></w:p><w:p><w:pPr><w:spacing w:line="560" w:lineRule="exact"/></w:pPr></w:p><w:p><w:pPr><w:spacing w:line="400" w:lineRule="atLeast"/></w:pPr></w:p><w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#;
+        assert_eq!(extract_doc_grid_line_pitch(sample), 312);
+
+        let scaled = normalize_ooxml_cjk_spacing(sample, 312, false, true);
+        assert!(scaled.contains("w:type=\"default\""));
+        assert!(!scaled.contains("w:type=\"lines\""));
+        // Preserves non-zero Word twips (156), converts afterLines=100 -> 312, and materializes WPS before="0" beforeLines="50" -> 156
+        assert!(!scaled.contains("w:beforeLines"));
+        assert!(!scaled.contains("w:afterLines"));
+        assert!(scaled.contains("w:before=\"156\""));
+        assert!(scaled.contains("w:after=\"312\""));
+        assert!(scaled.contains("w:after=\"156\""));
+        // Line spacing: scales auto 312 -> 253, leaves exact/atLeast untouched
+        assert!(scaled.contains("w:line=\"253\" w:lineRule=\"auto\""));
+        assert!(scaled.contains("w:line=\"253\"/>"));
+        assert!(scaled.contains("w:line=\"560\" w:lineRule=\"exact\""));
+        assert!(scaled.contains("w:line=\"400\" w:lineRule=\"atLeast\""));
+
+        // Styles docDefaults with self-closing <w:pPrDefault/> or without w:line gets default single-line compensation
+        let styles_self_closing = r#"<w:styles><w:docDefaults><w:pPrDefault/></w:docDefaults></w:styles>"#;
+        let normalized_sc = normalize_ooxml_cjk_spacing(styles_self_closing, 312, true, true);
+        assert!(normalized_sc.contains("w:line=\"195\" w:lineRule=\"auto\""));
+
+        let styles = r#"<w:styles><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="0"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#;
+        let normalized_styles = normalize_ooxml_cjk_spacing(styles, 312, true, true);
+        assert!(normalized_styles.contains("w:after=\"0\" w:line=\"195\" w:lineRule=\"auto\""));
+
+        // When Windows SimSun is available, XML is left untouched
+        let unscaled = normalize_ooxml_cjk_spacing(sample, 312, false, false);
+        assert_eq!(unscaled, sample);
+    }
+
+    #[test]
+    fn stage_fonts_links_valid_fonts_and_detects_simsun() {
+        let temp = TemporaryDirectory::create().unwrap();
+        let src_dir = temp.0.join("bundle_fonts");
+        let profile_dir = temp.0.join("profile");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("SimSun.ttc"), b"fake-font").unwrap();
+        fs::write(src_dir.join("README.txt"), b"ignore-me").unwrap();
+
+        let found_simsun = stage_fonts_from_dirs(&profile_dir, &[src_dir]);
+        assert!(found_simsun);
+        assert!(profile_dir.join("user/fonts/SimSun.ttc").exists());
+        assert!(!profile_dir.join("user/fonts/README.txt").exists());
     }
 }

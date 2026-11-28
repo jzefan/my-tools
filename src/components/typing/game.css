@@ -89,6 +89,33 @@
 .tg-hub-content button { min-height: 32px; }
 .tg-hub-content button[class*="px-3"][class*="py-2.5"] { padding-top: 15px; padding-bottom: 15px; }
 .tg-hub-content h1.text-sm { color: var(--tg-bone); letter-spacing: .08em; margin-bottom: 12px; }
+/* Reading hub: sticky lesson index beside the article list */
+.tg-read-layout { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 26px; align-items: start; }
+.tg-read-toc { position: sticky; top: 0; z-index: 1; max-height: calc(100vh - 220px); overflow-y: auto; overscroll-behavior: contain; padding: 12px 12px 14px 13px; border-left: 1px solid var(--tg-line); background: linear-gradient(90deg, #e7b47308, transparent 85%); }
+.tg-read-toc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-bottom: 9px; border-bottom: 1px solid var(--tg-line); }
+.tg-read-toc-total { font-size: 10px; color: var(--tg-dim); letter-spacing: .1em; font-variant-numeric: tabular-nums; }
+.tg-read-toc-group + .tg-read-toc-group { margin-top: 10px; }
+.typing-game .tg-read-toc-book { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-height: 26px; padding: 2px 0; background: transparent; border: 0; color: var(--tg-bone); font-size: 12px; letter-spacing: .04em; text-align: left; }
+.tg-read-toc-book-name { display: inline-flex; align-items: center; }
+.tg-read-toc-book-name::before { content: ''; width: 5px; height: 5px; margin-right: 7px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(-45deg); opacity: .55; transition: transform .15s; }
+.typing-game .tg-read-toc-book[aria-expanded="true"] .tg-read-toc-book-name { color: var(--tg-signal); }
+.typing-game .tg-read-toc-book[aria-expanded="true"] .tg-read-toc-book-name::before { transform: rotate(45deg); opacity: 1; }
+.typing-game .tg-read-toc-book small { color: var(--tg-dim); font-size: 10px; font-variant-numeric: tabular-nums; }
+.typing-game .tg-read-toc-book:hover { color: var(--tg-signal); }
+.typing-game .tg-read-toc-book:hover small { color: var(--tg-signal); }
+.typing-game .tg-read-toc-nums { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; margin-top: 3px; }
+.typing-game .tg-read-toc-nums button { display: block; width: 100%; min-height: 22px; padding: 0; background: #e9e5da08; border: 1px solid transparent; color: var(--tg-muted); font-size: 11px; line-height: 20px; font-variant-numeric: tabular-nums; }
+.typing-game .tg-read-toc-nums button:hover:not(:disabled) { color: var(--tg-signal); border-color: #e7b47370; background: #e7b47314; }
+.typing-game .tg-read-toc-nums button.is-aim { color: #1e211e; background: var(--tg-signal); border-color: var(--tg-signal); font-weight: 650; }
+.tg-read-group { scroll-margin-top: 12px; }
+.tg-read-group + .tg-read-group { margin-top: 12px; }
+.tg-read-row { scroll-margin-top: 12px; }
+.typing-game .tg-read-row.is-aim { background: #e7b4731f; box-shadow: inset 2px 0 0 var(--tg-signal); }
+@media (max-width: 900px) {
+  .tg-read-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .tg-read-toc { position: static; max-height: none; overflow: visible; border-left: 0; border-top: 1px solid var(--tg-line); padding: 10px 10px 12px 0; background: none; }
+  .typing-game .tg-read-toc-nums { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+}
 .tg-loading { margin: auto; text-align: center; padding: 24px; }
 .tg-loading h1 { font-size: 28px; letter-spacing: .14em; margin: 12px; }
 .tg-loading p { color: var(--tg-muted); font-size: 13px; margin: 20px; }

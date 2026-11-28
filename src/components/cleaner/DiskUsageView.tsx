@@ -6,6 +6,18 @@ import { cleanerApi } from '../../services/cleanerApi';
 import { api, isTauriEnvironment } from '../../services/api';
 import { confirmDialog, alertDialog } from '../../utils/dialog';
 import { formatDiskSize, formatFileSize, getPathBreadcrumbs } from '../../utils/format';
+import { isWindows, revealLabel } from '../../utils/platform';
+
+const USER_DIRECTORY = '~';
+const SYSTEM_DISK = '/';
+const MODIFIED_DATE = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function formatModifiedAt(timestamp: number | null) {
+  return typeof timestamp === 'number' ? MODIFIED_DATE.format(timestamp * 1000) : '';
+}
 
 const SEGMENT_COLORS = [
   'bg-indigo-500',
@@ -18,10 +30,23 @@ const SEGMENT_COLORS = [
   'bg-slate-400',
 ];
 
+function isDriveRoot(path: string): boolean {
+  return /^[a-zA-Z]:[\\/]?$/.test(path);
+}
+
+function isRootPath(path: string): boolean {
+  return !path || path === '/' || isDriveRoot(path);
+}
+
+function pathSep(path: string): string {
+  return path.includes('\\') || /^[a-zA-Z]:/.test(path) ? '\\' : '/';
+}
+
 function baseName(path: string): string {
   if (!path || path === '/') return '本机磁盘';
-  const trimmed = path.replace(/\/+$/, '');
-  const index = trimmed.lastIndexOf('/');
+  if (isDriveRoot(path)) return `本地磁盘 (${path.slice(0, 2).toUpperCase()})`;
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return trimmed.slice(index + 1) || trimmed;
 }
 
@@ -45,7 +70,7 @@ function visibleSize(
   cache: Record<string, DiskUsageScan>,
   seen = new Set<string>(),
 ): number {
-  if (!path || seen.has(path)) return fallback;
+  if (isWindows() || !path || seen.has(path)) return fallback;
   const scan = cache[path];
   if (!scan) return fallback;
   if (scan.entries.length === 0) return Math.max(fallback, scan.size_bytes);
@@ -58,14 +83,34 @@ function visibleSize(
 }
 
 function underHome(path: string, home: string): boolean {
-  const base = home.replace(/\/+$/, '');
-  return !!path && !!base && path.startsWith(`${base}/`);
+  if (!path || !home) return false;
+  const sep = pathSep(home);
+  const base = home.replace(/[\\/]+$/, '');
+  if (sep === '\\') {
+    const pLower = path.replace(/\//g, '\\').toLowerCase();
+    const bLower = base.replace(/\//g, '\\').toLowerCase();
+    return pLower.startsWith(`${bLower}\\`);
+  }
+  return path.startsWith(`${base}/`);
+}
+
+function isChildOrSame(candidate: string, target: string): boolean {
+  if (candidate === target) return true;
+  const sep = pathSep(target);
+  const trimmed = target.replace(/[\\/]+$/, '');
+  return candidate.startsWith(`${trimmed}${sep}`);
 }
 
 function parentPath(path: string): string {
-  const trimmed = path.replace(/\/+$/, '');
-  const index = trimmed.lastIndexOf('/');
-  return index <= 0 ? '/' : trimmed.slice(0, index);
+  if (!path || path === '/') return '/';
+  if (isDriveRoot(path)) return `${path.slice(0, 2)}\\`;
+  const sep = pathSep(path);
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (index <= 0) return '/';
+  const parent = trimmed.slice(0, index);
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}${sep}`;
+  return parent;
 }
 
 function dropUsagePath(cache: Record<string, DiskUsageScan>, path: string): Record<string, DiskUsageScan> {
@@ -86,8 +131,9 @@ function dropUsagePath(cache: Record<string, DiskUsageScan>, path: string): Reco
     };
   }
   let cursor = parent;
-  while (cursor !== '/') {
+  while (!isRootPath(cursor)) {
     const up = parentPath(cursor);
+    if (up === cursor) break;
     const scan = next[up];
     if (scan) {
       next[up] = {
@@ -108,7 +154,7 @@ function dropUsagePath(cache: Record<string, DiskUsageScan>, path: string): Reco
     cursor = up;
   }
   for (const key of Object.keys(next)) {
-    if (key === path || key.startsWith(`${path}/`)) delete next[key];
+    if (isChildOrSame(key, path)) delete next[key];
   }
   return next;
 }
@@ -163,6 +209,7 @@ const UsageRows: React.FC<UsageRowsProps> = ({
       const color = colors?.get(entry.path || entry.name) || 'bg-indigo-500';
       const size = visibleSize(entry.path, entry.size_bytes, cache);
       const width = shareOf(size, rootTotal);
+      const modified = formatModifiedAt(entry.modified_at);
       return (
         <React.Fragment key={key}>
           <div
@@ -195,6 +242,12 @@ const UsageRows: React.FC<UsageRowsProps> = ({
             <span className="w-12 shrink-0 text-right font-mono text-[10px] text-slate-400">
               {shareLabel(size, rootTotal)}
             </span>
+            <span
+              className="hidden sm:block w-28 shrink-0 whitespace-nowrap text-right tabular-nums text-[11px] text-slate-500 dark:text-slate-400"
+              title={modified ? `最近修改 ${modified}` : undefined}
+            >
+              {modified || '—'}
+            </span>
             <span className="w-12 shrink-0 flex justify-end">
               {entry.kind === 'dir' && underHome(entry.path, homePath) && (
                 <button
@@ -214,7 +267,7 @@ const UsageRows: React.FC<UsageRowsProps> = ({
               {entry.path && (
                 <button
                   type="button"
-                  title="在访达中显示"
+                  title={revealLabel()}
                   onClick={(event) => onReveal(entry.path, event)}
                   className="p-1 rounded text-slate-400 opacity-0 group-hover:opacity-100 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700 cursor-pointer"
                 >
@@ -246,7 +299,7 @@ const UsageRows: React.FC<UsageRowsProps> = ({
 };
 
 export const DiskUsageView: React.FC = () => {
-  const [rootPath, setRootPath] = useState('/');
+  const [rootPath, setRootPath] = useState(USER_DIRECTORY);
   const [cache, setCache] = useState<Record<string, DiskUsageScan>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loadingPath, setLoadingPath] = useState<string | null>(null);
@@ -257,9 +310,11 @@ export const DiskUsageView: React.FC = () => {
   const cacheRef = useRef(cache);
   const expandedRef = useRef(expanded);
   const rootPathRef = useRef(rootPath);
-  const watchRef = useRef(0);
+  const diskRootRef = useRef(SYSTEM_DISK);
   const removedRef = useRef<string[]>([]);
   const runRef = useRef(0);
+  const nextRunRef = useRef(0);
+  const requestedPathRef = useRef<string | null>(null);
   const pendingRef = useRef<string[]>([]);
   cacheRef.current = cache;
   expandedRef.current = expanded;
@@ -286,23 +341,32 @@ export const DiskUsageView: React.FC = () => {
       pendingRef.current.push(path);
       return;
     }
-    const token = ++runRef.current;
+    const token = ++nextRunRef.current;
+    runRef.current = token;
+    requestedPathRef.current = path;
     pendingRef.current = pendingRef.current.filter((item) => item !== path);
     setLoadingPath(path);
+    setProgress(null);
     setError(null);
     try {
-      const scan = await cleanerApi.scanDiskUsage(path);
+      const scan = await cleanerApi.scanDiskUsage(path === USER_DIRECTORY ? undefined : path);
       if (runRef.current !== token) return;
-      if (removedRef.current.some((item) => path === item || path.startsWith(`${item}/`))) {
+      if (removedRef.current.some((item) => isChildOrSame(path, item))) {
         setLoadingPath((current) => (current === path ? null : current));
         return;
       }
       if (scan.home_path) setHomePath(scan.home_path);
-      const next = { ...cacheRef.current, [path]: scan };
+      const actualKey = scan.root_path || path;
+      if (path === SYSTEM_DISK) diskRootRef.current = actualKey;
+      const next = { ...cacheRef.current, [actualKey]: scan };
+      if (actualKey !== path && rootPathRef.current === path) {
+        rootPathRef.current = actualKey;
+        setRootPath(actualKey);
+      }
       cacheRef.current = next;
       setCache(next);
-      setLoadingPath((current) => (current === path ? null : current));
-      setProgress((current) => (current?.root_path === path ? null : current));
+      setLoadingPath((current) => (current === path || current === actualKey ? null : current));
+      setProgress((current) => (current?.root_path === path || current?.root_path === actualKey ? null : current));
     } catch (err) {
       if (runRef.current !== token) {
         const wanted = path === rootPathRef.current || expandedRef.current.has(path);
@@ -317,6 +381,7 @@ export const DiskUsageView: React.FC = () => {
     } finally {
       if (runRef.current === token) {
         runRef.current = 0;
+        requestedPathRef.current = null;
         drain();
       }
     }
@@ -329,6 +394,12 @@ export const DiskUsageView: React.FC = () => {
     let stopped = false;
     if (isTauriEnvironment()) {
       void listen<DiskUsageProgress>('disk-usage-progress', (event) => {
+        const requested = requestedPathRef.current;
+        const actual = event.payload.root_path;
+        const matches = requested === actual ||
+          (requested === USER_DIRECTORY && actual === event.payload.home_path) ||
+          (requested === SYSTEM_DISK && isRootPath(actual));
+        if (stopped || !matches) return;
         if (event.payload.home_path) setHomePath(event.payload.home_path);
         setProgress(event.payload);
       }).then((stop) => {
@@ -336,17 +407,20 @@ export const DiskUsageView: React.FC = () => {
         else unlisten = stop;
       });
     }
-    void loadRef.current('/');
+    void loadRef.current(USER_DIRECTORY, false, true);
     return () => {
       stopped = true;
       unlisten?.();
-      watchRef.current += 1;
+      runRef.current = 0;
+      requestedPathRef.current = null;
+      pendingRef.current = [];
     };
   }, []);
 
   const selectRoot = (path: string) => {
     if (!path || path === rootPath) return;
     removedRef.current = [];
+    setError(null);
     rootPathRef.current = path;
     expandedRef.current = new Set();
     setRootPath(path);
@@ -357,8 +431,8 @@ export const DiskUsageView: React.FC = () => {
   const rescan = () => {
     removedRef.current = [];
     expandedRef.current = new Set();
-    setExpanded(new Set());
-    void load(rootPath, true, true);
+    setExpanded(expandedRef.current);
+    void load(rootPathRef.current, true, true);
   };
 
   const toggle = (entry: DiskUsageEntry) => {
@@ -383,22 +457,40 @@ export const DiskUsageView: React.FC = () => {
   const removeEntry = async (entry: DiskUsageEntry, event: React.MouseEvent) => {
     event.stopPropagation();
     if (entry.kind !== 'dir' || !underHome(entry.path, homePath) || deletingPath) return;
-    const confirmed = await confirmDialog(`确定删除「${entry.name}」吗？删除后无法撤销。`);
-    if (!confirmed) return;
+    const modified = formatModifiedAt(entry.modified_at);
+    const date = modified ? `\n最近修改 ${modified}` : '';
     setDeletingPath(entry.path);
     try {
-      const result = await cleanerApi.deleteUsagePath(entry.path);
+      if (!(await confirmDialog(`永久删除「${entry.name}」？${date}`))) return;
+      let result = await cleanerApi.deleteUsagePath(entry.path);
+      if (!result.success && typeof result.authorization_id === 'number') {
+        const retry = await confirmDialog(`权限不足。以管理员权限继续删除「${entry.name}」？${date}`);
+        if (retry) {
+          result = await cleanerApi.retryUsageDeleteAsAdmin(result.authorization_id);
+        } else {
+          result = { ...result, cancelled: true };
+        }
+      }
       if (!result.success) {
-        await alertDialog(result.errors[0] || '删除失败');
+        if (!result.cancelled) {
+          await alertDialog(result.errors[0] || '删除失败');
+        }
+        // A failed deletion can still remove some contents.
+        const next = Object.fromEntries(Object.entries(cacheRef.current).filter(([path]) =>
+          !isChildOrSame(path, entry.path) && !isChildOrSame(entry.path, path)
+        ));
+        cacheRef.current = next;
+        setCache(next);
+        rescan();
         return;
       }
       removedRef.current.push(entry.path);
       const nextExpanded = new Set(
-        [...expandedRef.current].filter((item) => item !== entry.path && !item.startsWith(`${entry.path}/`)),
+        [...expandedRef.current].filter((item) => !isChildOrSame(item, entry.path)),
       );
       expandedRef.current = nextExpanded;
       setExpanded(nextExpanded);
-      pendingRef.current = pendingRef.current.filter((item) => item !== entry.path && !item.startsWith(`${entry.path}/`));
+      pendingRef.current = pendingRef.current.filter((item) => !isChildOrSame(item, entry.path));
       const next = dropUsagePath(cacheRef.current, entry.path);
       cacheRef.current = next;
       setCache(next);
@@ -427,7 +519,7 @@ export const DiskUsageView: React.FC = () => {
 
   // Automatically watch for Full Disk Access permission when permission issues exist
   useEffect(() => {
-    if (!scan?.permission_denied) return;
+    if (isWindows() || !scan?.permission_denied) return;
 
     let isChecking = false;
     let timerId: number | null = null;
@@ -494,9 +586,11 @@ export const DiskUsageView: React.FC = () => {
   const topEntries = ranked.slice(0, 8);
   const restBytes = ranked.slice(8).reduce((sum, entry) => sum + visibleSize(entry.path, entry.size_bytes, cache), 0);
   const colors = new Map(topEntries.map((entry, index) => [entry.path || entry.name, SEGMENT_COLORS[index]]));
-  const crumbs = rootPath === '/' ? [] : getPathBreadcrumbs(rootPath);
+  const viewingHome = rootPath === USER_DIRECTORY || rootPath === homePath;
+  const viewingDisk = !viewingHome && isRootPath(rootPath);
+  const crumbs = viewingHome || viewingDisk ? [] : getPathBreadcrumbs(rootPath);
   const progressText =
-    loadingRoot && progress?.root_path === rootPath
+    loadingRoot && progress
       ? `正在统计 ${baseName(progress.current_path)} · ${progress.scanned_files.toLocaleString('zh-CN')} 个文件 · ${formatFileSize(progress.scanned_bytes)}`
       : loadingRoot
         ? '正在统计'
@@ -505,7 +599,7 @@ export const DiskUsageView: React.FC = () => {
   if (scan && !scan.supported) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-slate-500 dark:text-slate-400">
-        磁盘清理暂仅支持macOS
+        磁盘清理暂仅支持 macOS 与 Windows
       </div>
     );
   }
@@ -517,26 +611,27 @@ export const DiskUsageView: React.FC = () => {
           <div className="flex items-center gap-1.5 text-xs">
             <button
               type="button"
-              onClick={() => selectRoot('/')}
+              aria-pressed={viewingHome}
+              onClick={() => !viewingHome && selectRoot(homePath || USER_DIRECTORY)}
               className={`px-2.5 py-1 rounded-lg font-medium cursor-pointer ${
-                rootPath === '/'
-                  ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              本机磁盘
-            </button>
-            <button
-              type="button"
-              disabled={!homePath}
-              onClick={() => homePath && selectRoot(homePath)}
-              className={`px-2.5 py-1 rounded-lg font-medium cursor-pointer disabled:opacity-40 ${
-                homePath && rootPath === homePath
+                viewingHome
                   ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
                   : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               用户目录
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewingDisk}
+              onClick={() => !viewingDisk && selectRoot(diskRootRef.current)}
+              className={`px-2.5 py-1 rounded-lg font-medium cursor-pointer ${
+                viewingDisk
+                  ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              整个磁盘
             </button>
           </div>
           <button
@@ -552,14 +647,18 @@ export const DiskUsageView: React.FC = () => {
 
         <div className="mt-3 flex items-baseline justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{scan?.root_name || baseName(rootPath)}</div>
+            <div className="text-sm font-semibold truncate">
+              {scan?.root_name || (viewingHome ? '用户目录' : baseName(rootPath))}
+            </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-              {scan ? `已统计 ${formatFileSize(shownRoot)} · ${scan.file_count.toLocaleString('zh-CN')} 个文件` : progressText || '正在统计'}
+              {scan
+                ? `已统计 ${formatFileSize(shownRoot)} · ${scan.file_count.toLocaleString('zh-CN')} 个文件`
+                : error ? '统计失败' : progressText || '正在统计'}
             </div>
           </div>
           {scan && scan.disk_total_bytes > 0 && (
             <div className="text-[11px] text-slate-400 font-mono shrink-0">
-              已用 {formatDiskSize(diskUsed)} / 共 {formatDiskSize(scan.disk_total_bytes)}
+              磁盘已用 {formatDiskSize(diskUsed)} / 共 {formatDiskSize(scan.disk_total_bytes)}
             </div>
           )}
         </div>
@@ -585,8 +684,8 @@ export const DiskUsageView: React.FC = () => {
 
         {crumbs.length > 0 && (
           <div className="mt-2 flex items-center gap-1 text-[11px] text-slate-500 min-w-0 overflow-x-auto">
-            <button type="button" onClick={() => selectRoot('/')} className="shrink-0 hover:text-sky-600 cursor-pointer">
-              本机磁盘
+            <button type="button" onClick={() => selectRoot(diskRootRef.current)} className="shrink-0 hover:text-sky-600 cursor-pointer">
+              整个磁盘
             </button>
             {crumbs.map((crumb) => (
               <React.Fragment key={crumb.path}>
@@ -627,15 +726,17 @@ export const DiskUsageView: React.FC = () => {
               <Lock className="w-3.5 h-3.5 shrink-0 text-amber-500" />
               <span className="truncate">部分目录未能读取</span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void cleanerApi.openFullDiskAccessSettings();
-              }}
-              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium shrink-0 cursor-pointer"
-            >
-              去系统设置开启
-            </button>
+            {!isWindows() && (
+              <button
+                type="button"
+                onClick={() => {
+                  void cleanerApi.openFullDiskAccessSettings();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium shrink-0 cursor-pointer"
+              >
+                去系统设置开启
+              </button>
+            )}
           </div>
         )}
 
@@ -643,30 +744,35 @@ export const DiskUsageView: React.FC = () => {
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2">
-        {!scan && (
+        {!scan && !error && (
           <div className="h-64 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
             <RefreshCw className="w-5 h-5 text-sky-500 animate-spin" />
             <span>{progressText || '正在统计'}</span>
           </div>
         )}
         {scan && scan.entries.length === 0 && !loadingRoot && (
-          <div className="h-64 flex items-center justify-center text-xs text-slate-400">空</div>
+          <div className="h-64 flex items-center justify-center text-xs text-slate-400">{scan.permission_denied ? "无法读取目录内容" : "空"}</div>
         )}
         {scan && scan.entries.length > 0 && (
-          <UsageRows
-            entries={scan.entries}
-            depth={0}
-            rootTotal={shownRoot}
-            colors={colors}
-            cache={cache}
-            expanded={expanded}
-            loadingPath={loadingPath}
-            homePath={homePath}
-            deletingPath={deletingPath}
-            onToggle={toggle}
-            onReveal={reveal}
-            onDelete={removeEntry}
-          />
+          <>
+            <div className="hidden sm:block pb-1 pr-16 text-right text-[11px] text-slate-500 dark:text-slate-400">
+              最近修改
+            </div>
+            <UsageRows
+              entries={scan.entries}
+              depth={0}
+              rootTotal={shownRoot}
+              colors={colors}
+              cache={cache}
+              expanded={expanded}
+              loadingPath={loadingPath}
+              homePath={homePath}
+              deletingPath={deletingPath}
+              onToggle={toggle}
+              onReveal={reveal}
+              onDelete={removeEntry}
+            />
+          </>
         )}
         {scan && loadingRoot && scan.entries.length === 0 && (
           <div className="h-40 flex items-center justify-center text-xs text-slate-400">

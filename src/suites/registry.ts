@@ -19,6 +19,7 @@ import {
   Search,
   Bookmark,
   Keyboard,
+  Stamp,
   Timer,
   BarChart3,
   Share2,
@@ -29,6 +30,7 @@ import {
   Wrench,
   PackageX,
   Container,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { SuiteConfig, SuiteId, ActiveTabId, DocSubTab } from './types';
 
@@ -71,6 +73,14 @@ export const DOCS_SUITE: SuiteConfig = {
       icon: Sparkles,
       color: 'text-amber-500',
       activeBg: 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+    },
+    {
+      id: 'seal',
+      label: '电子章',
+      sublabel: 'PDF / Word',
+      icon: Stamp,
+      color: 'text-rose-500',
+      activeBg: 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
     },
     {
       id: 'system',
@@ -145,10 +155,18 @@ export const CLEANER_SUITE: SuiteConfig = {
     {
       id: 'cleaner_uninstall',
       label: '软件卸载',
-      sublabel: '应用卸载与残余清理',
+      sublabel: '一键卸载与残余清理',
       icon: PackageX,
       color: 'text-rose-500',
       activeBg: 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+    },
+    {
+      id: 'cleaner_optimizer',
+      label: '启动与服务',
+      sublabel: '启动项清理与系统服务',
+      icon: SlidersHorizontal,
+      color: 'text-violet-500',
+      activeBg: 'bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800',
     },
     {
       id: 'cleaner_docker',
@@ -407,7 +425,7 @@ export function resolveLaunchTarget(initialAction?: string): {
     }
   }
 
-  const docTabs: DocSubTab[] = ['merge', 'convert', 'compress', 'watermark', 'system'];
+  const docTabs: DocSubTab[] = ['merge', 'convert', 'compress', 'watermark', 'seal', 'system'];
   if (docTabs.includes(initialAction as DocSubTab)) {
     if (isSuiteEnabled('docs')) {
       return { suiteId: 'docs', tab: initialAction as DocSubTab };

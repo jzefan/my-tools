@@ -40,15 +40,18 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:typing": "vite --mode typing",
-    "test:typing": "node --test tests/typing*.test.ts"
+    "test:typing": "node --test tests/typing*.test.ts",
+    "nce:import": "node tools/import-nce.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "clsx": "^2.1.1",
     "docx-preview": "^0.4.1",
+    "html2canvas-pro": "^2.6.4",
     "jszip": "^3.10.2",
     "lucide-react": "^1.66.0",
+    "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

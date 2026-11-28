@@ -3,13 +3,30 @@
 //! copies under `/System/Volumes/Data` are skipped so `/Users` is not counted twice.
 
 use serde::Serialize;
+#[cfg(any(unix, windows))]
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "macos")]
+#[path = "disk_usage_admin.rs"]
+mod admin_delete;
+
+pub(crate) fn retry_delete_as_admin(authorization_id: u64) -> UsageDeleteResult {
+    #[cfg(target_os = "macos")]
+    return admin_delete::retry(authorization_id);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = authorization_id;
+        delete_error("当前平台无法从应用内请求管理员授权")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +44,7 @@ pub struct DiskUsageEntry {
     pub path: String,
     pub size_bytes: u64,
     pub file_count: u64,
+    pub modified_at: Option<u64>,
     pub kind: UsageKind,
     pub permission_denied: bool,
 }
@@ -58,6 +76,7 @@ pub struct DiskUsageProgress {
 const CANCELLED: &str = "cancelled";
 const OTHER_DIRS: &str = "其余目录";
 const OTHER_FILES: &str = "其余文件";
+#[cfg(unix)]
 const DATA_VOLUME: &str = "/System/Volumes/Data";
 
 struct PackLimits {
@@ -78,6 +97,7 @@ struct Raw {
     path: String,
     size_bytes: u64,
     file_count: u64,
+    modified_at: Option<u64>,
     kind: UsageKind,
     permission_denied: bool,
 }
@@ -85,6 +105,7 @@ struct Raw {
 struct Measure {
     bytes: u64,
     files: u64,
+    modified_at: Option<u64>,
     denied: bool,
     cancelled: bool,
 }
@@ -98,11 +119,362 @@ pub fn scan_disk_usage(
     {
         scan_unix(path, progress, cancel)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        scan_windows(path, progress, cancel)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = (path, progress, cancel);
         Ok(empty_scan(false, "", ""))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(windows)]
+fn drive_root_of(path: &Path) -> Option<String> {
+    use std::path::{Component::Prefix, Prefix::{Disk, VerbatimDisk, UNC, VerbatimUNC}};
+    match path.components().next()? {
+        Prefix(prefix) => match prefix.kind() {
+            Disk(letter) | VerbatimDisk(letter) => Some(format!("{}:\\", letter as char)),
+            UNC(server, share) | VerbatimUNC(server, share) => {
+                Some(format!(r"\\{}\{}\", server.to_string_lossy(), share.to_string_lossy()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_volumes(exclude_drive: Option<&str>) -> Vec<DiskUsageEntry> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut volumes = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = format!("{letter}:\\");
+        if let Some(ex) = exclude_drive {
+            if ex.eq_ignore_ascii_case(&root) {
+                continue;
+            }
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE {
+            continue;
+        }
+        let (total, free) = crate::disk_cleaner::get_drive_capacity(&root);
+        let used = total.saturating_sub(free);
+        volumes.push(DiskUsageEntry {
+            name: format!("{letter}:"),
+            path: root,
+            size_bytes: used,
+            file_count: 0,
+            modified_at: None,
+            kind: UsageKind::Volume,
+            permission_denied: false,
+        });
+    }
+    volumes.sort_by(|a, b| a.name.cmp(&b.name));
+    volumes
+}
+
+#[cfg(target_os = "windows")]
+fn measure_tree_windows(
+    root: &Path,
+    tick: &Tick<'_>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> (Measure, HashMap<crate::windows_fs::FileId, u64>) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut bytes = 0u64;
+    let mut hard_links = HashMap::new();
+    let mut files = 0u64;
+    let mut modified_at = fs::symlink_metadata(root).ok().and_then(|meta| modified_secs(&meta));
+    let mut denied = false;
+    let mut pending_files = 0u64;
+    let mut pending_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        if cancel() {
+            return (Measure { bytes, files, modified_at, denied, cancelled: true }, hard_links);
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                denied = true;
+                continue;
+            }
+        };
+        for (idx, item) in entries.enumerate() {
+            if idx % 256 == 0 && cancel() {
+                return (Measure { bytes, files, modified_at, denied, cancelled: true }, hard_links);
+            }
+            let Ok(entry) = item else {
+                denied = true;
+                continue;
+            };
+            let child = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                denied = true;
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            modified_at = modified_at.max(modified_secs(&meta));
+            if meta.is_dir() {
+                stack.push(child);
+            } else if meta.is_file() {
+                let state = match crate::windows_fs::file_state(&child) {
+                    Ok(state) => state,
+                    Err(_) => { denied = true; continue; }
+                };
+                if state.links > 1 {
+                    hard_links.insert(state.id, state.allocation);
+                    continue;
+                }
+                let sz = state.allocation;
+                bytes = bytes.saturating_add(sz);
+                files = files.saturating_add(1);
+                pending_files += 1;
+                pending_bytes = pending_bytes.saturating_add(sz);
+                if pending_files >= 64 {
+                    tick.add(&dir, pending_files, pending_bytes);
+                    pending_files = 0;
+                    pending_bytes = 0;
+                }
+            }
+        }
+        if pending_files > 0 {
+            tick.add(&dir, pending_files, pending_bytes);
+            pending_files = 0;
+            pending_bytes = 0;
+        }
+    }
+
+    (Measure { bytes, files, modified_at, denied, cancelled: false }, hard_links)
+}
+
+#[cfg(target_os = "windows")]
+fn scan_windows(
+    raw_path: &str,
+    progress: &(dyn Fn(DiskUsageProgress) + Sync),
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<DiskUsageScan, String> {
+    if cancel() {
+        return Err(CANCELLED.into());
+    }
+    let resolved = if raw_path.is_empty() || raw_path == "/" {
+        crate::disk_cleaner::system_drive_root().ok_or("无法获取 Windows 系统盘")?
+    } else {
+        raw_path.to_string()
+    };
+    let path: PathBuf = Path::new(&resolved).components().collect();
+    if !path.is_absolute() {
+        return Err("需要绝对路径".into());
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("无法读取目录: {e}"))?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err("不是目录".into());
+    }
+
+    let root_path = path.to_string_lossy().into_owned();
+    let home = home_path();
+    let emit = {
+        let root_path = root_path.clone();
+        let home = home.clone();
+        move |files: u64, bytes: u64, current: &str| {
+            progress(DiskUsageProgress {
+                root_path: root_path.clone(),
+                current_path: current.to_string(),
+                scanned_files: files,
+                scanned_bytes: bytes,
+                home_path: home.clone(),
+            });
+        }
+    };
+    emit(0, 0, &root_path);
+
+    let mut dir_jobs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<Raw> = Vec::new();
+    let mut file_ids = HashSet::new();
+    let mut denied = false;
+    let current_drive = drive_root_of(&path);
+    let is_drive_root = path.parent().is_none();
+
+    let entries = match fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err("目录不存在".into()),
+        Err(_) => {
+            let mut scan = empty_scan(true, &root_path, &home);
+            scan.permission_denied = true;
+            scan.root_name = root_name(&path);
+            return Ok(scan);
+        }
+    };
+
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_cached_key(|entry| entry.as_ref().ok().map(fs::DirEntry::file_name));
+    for (index, item) in entries.into_iter().enumerate() {
+        if index % 256 == 0 && cancel() {
+            return Err(CANCELLED.into());
+        }
+        let Ok(entry) = item else {
+            denied = true;
+            continue;
+        };
+        let child = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_drive_root && name.eq_ignore_ascii_case("System Volume Information") {
+            continue;
+        }
+        let Ok(child_meta) = fs::symlink_metadata(&child) else {
+            denied = true;
+            continue;
+        };
+        if is_reparse_or_symlink(&child_meta) {
+            continue;
+        }
+        if child_meta.is_dir() {
+            dir_jobs.push((name, child));
+        } else if child_meta.is_file() {
+            let Ok(state) = crate::windows_fs::file_state(&child) else {
+                denied = true;
+                continue;
+            };
+            if state.links > 1 && !file_ids.insert(state.id) {
+                continue;
+            }
+            let size = state.allocation;
+            files.push(Raw {
+                name,
+                path: child.to_string_lossy().into_owned(),
+                size_bytes: size,
+                file_count: 1,
+                modified_at: modified_secs(&child_meta),
+                kind: UsageKind::File,
+                permission_denied: false,
+            });
+        }
+    }
+
+    let volumes = collect_windows_volumes(current_drive.as_deref());
+
+    let tick_files = AtomicU64::new(0);
+    let tick_bytes = AtomicU64::new(0);
+    let last_emit = AtomicU64::new(now_ms());
+    let stop = AtomicBool::new(false);
+    let tick = Tick {
+        files: &tick_files,
+        bytes: &tick_bytes,
+        last_emit: &last_emit,
+        emit: &emit,
+    };
+
+    let queue = Mutex::new(dir_jobs);
+    let results = Mutex::new(Vec::new());
+    let job_count = lock(&queue).len();
+    let workers = if job_count == 0 {
+        0
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(job_count)
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if cancel() || stop.load(Ordering::Relaxed) {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let job = lock(&queue).pop();
+                let Some((name, job_path)) = job else { break };
+                let (measured, hard_links) = measure_tree_windows(&job_path, &tick, cancel);
+                if measured.cancelled {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                lock(&results).push((Raw {
+                    name,
+                    path: job_path.to_string_lossy().into_owned(),
+                    size_bytes: measured.bytes,
+                    file_count: measured.files,
+                    modified_at: measured.modified_at,
+                    kind: UsageKind::Dir,
+                    permission_denied: measured.denied,
+                }, hard_links));
+            });
+        }
+    });
+
+    if cancel() || stop.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+
+    let mut measured = results.into_inner().unwrap_or_else(|err| err.into_inner());
+    measured.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+    let mut dirs = Vec::with_capacity(measured.len());
+    for (mut dir, links) in measured {
+        denied |= dir.permission_denied;
+        for (id, bytes) in links {
+            if file_ids.insert(id) {
+                dir.size_bytes = dir.size_bytes.saturating_add(bytes);
+                dir.file_count += 1;
+            }
+        }
+        if dir.file_count > 0 || dir.permission_denied {
+            dirs.push(dir);
+        }
+    }
+    let entries = pack_entries(dirs, files, &DEFAULT_LIMITS);
+    let size_bytes = entries
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.size_bytes));
+    let file_count = entries
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.file_count));
+    emit(file_count, size_bytes, &root_path);
+
+    let (disk_total_bytes, disk_free_bytes) = current_drive
+        .as_deref()
+        .map(crate::disk_cleaner::get_drive_capacity)
+        .unwrap_or_else(crate::disk_cleaner::get_disk_capacity);
+
+    Ok(DiskUsageScan {
+        supported: true,
+        root_name: root_name(&path),
+        root_path,
+        home_path: home,
+        size_bytes,
+        file_count,
+        entries,
+        volumes,
+        permission_denied: denied,
+        disk_total_bytes,
+        disk_free_bytes,
+    })
 }
 
 #[cfg(unix)]
@@ -216,6 +588,7 @@ fn scan_unix(
                 path: child.to_string_lossy().into_owned(),
                 size_bytes: size,
                 file_count: 1,
+                modified_at: modified_secs(&child_meta),
                 kind: UsageKind::File,
                 permission_denied: false,
             });
@@ -276,6 +649,7 @@ fn scan_unix(
                         path: job_path.to_string_lossy().into_owned(),
                         size_bytes: measured.bytes,
                         file_count: measured.files,
+                        modified_at: measured.modified_at,
                         kind: UsageKind::Dir,
                         permission_denied: measured.denied,
                     });
@@ -322,7 +696,6 @@ fn scan_unix(
     })
 }
 
-#[cfg(unix)]
 struct Tick<'a> {
     files: &'a AtomicU64,
     bytes: &'a AtomicU64,
@@ -330,7 +703,6 @@ struct Tick<'a> {
     emit: &'a (dyn Fn(u64, u64, &str) + Send + Sync),
 }
 
-#[cfg(unix)]
 impl Tick<'_> {
     fn add(&self, path: &Path, file_delta: u64, byte_delta: u64) {
         let files = self.files.fetch_add(file_delta, Ordering::Relaxed) + file_delta;
@@ -366,13 +738,15 @@ fn measure_tree(
     let mut denied = false;
     let mut file_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut dirs_seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut modified_at = None;
     if let Ok(meta) = fs::symlink_metadata(root) {
+        modified_at = modified_secs(&meta);
         dirs_seen.insert((meta.dev(), meta.ino()));
     }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if cancel() {
-            return Measure { bytes, files, denied, cancelled: true };
+            return Measure { bytes, files, modified_at, denied, cancelled: true };
         }
         tick.add(&dir, 0, 0);
         let iter = match fs::read_dir(&dir) {
@@ -408,6 +782,7 @@ fn measure_tree(
                 if is_data_volume_mirror(&child, scan_root) {
                     continue;
                 }
+                modified_at = modified_at.max(modified_secs(&meta));
                 if dirs_seen.insert((meta.dev(), meta.ino())) {
                     stack.push(child);
                 }
@@ -416,6 +791,7 @@ fn measure_tree(
             if !meta.is_file() {
                 continue;
             }
+            modified_at = modified_at.max(modified_secs(&meta));
             if !file_inodes.insert((meta.dev(), meta.ino())) {
                 continue;
             }
@@ -437,7 +813,7 @@ fn measure_tree(
             tick.add(&dir, pending_files, pending_bytes);
         }
     }
-    Measure { bytes, files, denied, cancelled: false }
+    Measure { bytes, files, modified_at, denied, cancelled: false }
 }
 
 #[cfg(unix)]
@@ -519,6 +895,7 @@ fn push_volume(
         path: path.to_string_lossy().into_owned(),
         size_bytes,
         file_count: 0,
+        modified_at: None,
         kind: UsageKind::Volume,
         permission_denied: false,
     });
@@ -590,6 +967,7 @@ fn rollup(name: &str, kind: UsageKind, items: &[Raw]) -> Option<DiskUsageEntry> 
         path: String::new(),
         size_bytes: items.iter().fold(0, |sum, item| sum.saturating_add(item.size_bytes)),
         file_count: items.iter().fold(0, |sum, item| sum.saturating_add(item.file_count)),
+        modified_at: items.iter().filter_map(|item| item.modified_at).max(),
         kind,
         permission_denied: items.iter().any(|item| item.permission_denied),
     })
@@ -606,6 +984,7 @@ impl Raw {
             path: self.path,
             size_bytes: self.size_bytes,
             file_count: self.file_count,
+            modified_at: self.modified_at,
             kind: self.kind,
             permission_denied: self.permission_denied,
         }
@@ -615,10 +994,16 @@ impl Raw {
 fn root_name(path: &Path) -> String {
     if path == Path::new("/") {
         "本机磁盘".into()
+    } else if let Some(name) = path.file_name() {
+        name.to_string_lossy().into_owned()
     } else {
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string())
+        let display = path.to_string_lossy();
+        let trimmed = display.trim_end_matches(['\\', '/']);
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            format!("本地磁盘 ({})", trimmed.to_ascii_uppercase())
+        } else {
+            display.into_owned()
+        }
     }
 }
 
@@ -626,48 +1011,105 @@ fn root_name(path: &Path) -> String {
 pub struct UsageDeleteResult {
     pub success: bool,
     pub errors: Vec<String>,
+    pub permission_denied: bool,
+    pub authorization_id: Option<u64>,
+    pub cancelled: bool,
 }
 
 fn delete_error(message: impl Into<String>) -> UsageDeleteResult {
     UsageDeleteResult {
         success: false,
         errors: vec![message.into()],
+        permission_denied: false,
+        authorization_id: None,
+        cancelled: false,
     }
 }
 
 pub fn delete_home_directory(path: &str) -> UsageDeleteResult {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = path;
-        delete_error("磁盘清理暂仅支持macOS")
+        delete_error("磁盘清理暂仅支持 macOS 与 Windows")
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     {
         let Some(home) = dirs::home_dir() else {
             return delete_error("无法获取用户目录");
         };
-        delete_under_home(&home, Path::new(path))
+        delete_user_directory(&home, Path::new(path))
     }
 }
 
-#[cfg(unix)]
-fn delete_under_home(home: &Path, raw: &Path) -> UsageDeleteResult {
+#[cfg(any(unix, windows))]
+fn delete_user_directory(home: &Path, raw: &Path) -> UsageDeleteResult {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pending = lock(&admin_delete::PENDING);
+        *pending = None;
+        let canonical = match assert_deletable_dir(home, raw) {
+            Ok(path) => path,
+            Err(err) => return delete_error(err),
+        };
+        let approval = admin_delete::ApprovedDirectory::new(&canonical).ok();
+        let mut result = delete_validated_directory(home, raw);
+        if result.permission_denied && let Some(approval) = approval {
+            result.authorization_id = Some(approval.id);
+            *pending = Some(approval);
+        }
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    delete_under_home(home, raw)
+}
+
+#[cfg(any(unix, target_os = "windows"))]
+fn is_link_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_reparse_or_symlink(meta)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(any(unix, target_os = "windows"))]
+pub(crate) fn delete_under_home(home: &Path, raw: &Path) -> UsageDeleteResult {
     if let Err(err) = assert_deletable_dir(home, raw) {
         return delete_error(err);
     }
-    let mut errors = Vec::new();
-    remove_unfollowed(home, raw, &mut errors);
-    UsageDeleteResult {
-        success: errors.is_empty(),
-        errors,
-    }
+    delete_validated_directory(home, raw)
 }
 
-#[cfg(unix)]
-fn assert_deletable_dir(home: &Path, raw: &Path) -> Result<(), String> {
+#[cfg(any(unix, windows))]
+fn delete_validated_directory(home: &Path, path: &Path) -> UsageDeleteResult {
+    let mut result = UsageDeleteResult {
+        success: true,
+        errors: Vec::new(),
+        permission_denied: false,
+        authorization_id: None,
+        cancelled: false,
+    };
+    remove_unfollowed(home, path, &mut result);
+    result.success = result.errors.is_empty();
+    result
+}
+
+#[cfg(any(unix, windows))]
+fn report_io_error(result: &mut UsageDeleteResult, path: &Path, error: std::io::Error) {
+    result.permission_denied |= error.kind() == ErrorKind::PermissionDenied;
+    result.errors.push(format!("{}: {error}", path.display()));
+}
+
+#[cfg(any(unix, target_os = "windows"))]
+fn assert_deletable_dir(home: &Path, raw: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
 
     let path: PathBuf = raw.components().collect();
+    #[cfg(windows)]
+    crate::disk_cleaner::check_ancestors(&path).map_err(|err| format!("无法安全访问目录：{err}"))?;
     if !path.is_absolute() {
         return Err("需要绝对路径".into());
     }
@@ -685,7 +1127,7 @@ fn assert_deletable_dir(home: &Path, raw: &Path) -> Result<(), String> {
         current.push(name);
         let metadata = fs::symlink_metadata(&current)
             .map_err(|err| format!("{}: {err}", current.display()))?;
-        if metadata.file_type().is_symlink() {
+        if is_link_meta(&metadata) {
             return Err(format!("不删除符号链接: {}", current.display()));
         }
     }
@@ -698,28 +1140,38 @@ fn assert_deletable_dir(home: &Path, raw: &Path) -> Result<(), String> {
     if !canonical.starts_with(&canonical_home) || canonical == canonical_home {
         return Err("只能删除用户目录下的文件夹".into());
     }
-    Ok(())
+    Ok(canonical)
 }
 
-#[cfg(unix)]
-fn remove_unfollowed(home: &Path, path: &Path, errors: &mut Vec<String>) {
+#[cfg(any(unix, target_os = "windows"))]
+fn remove_unfollowed(home: &Path, path: &Path, result: &mut UsageDeleteResult) {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            errors.push(format!("{}: {err}", path.display()));
+            report_io_error(result, path, err);
             return;
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        if let Err(err) = fs::remove_file(path) {
-            errors.push(format!("{}: {err}", path.display()));
+    #[cfg(windows)]
+    if is_link_meta(&meta) {
+        result.errors.push(format!("已跳过链接或重解析点：{}", path.display()));
+        return;
+    }
+    if is_link_meta(&meta) || !meta.is_dir() {
+        #[cfg(windows)]
+        let removed = crate::windows_fs::file_state(path)
+            .and_then(|expected| crate::windows_fs::remove_file(path, &expected));
+        #[cfg(not(windows))]
+        let removed = fs::remove_file(path);
+        if let Err(err) = removed {
+            report_io_error(result, path, err);
         }
         return;
     }
     match (home.canonicalize(), path.canonicalize()) {
         (Ok(home_real), Ok(path_real)) if path_real.starts_with(&home_real) => {}
         _ => {
-            errors.push(format!("跳过超出用户目录的文件夹: {}", path.display()));
+            result.errors.push(format!("跳过超出用户目录的文件夹: {}", path.display()));
             return;
         }
     }
@@ -727,18 +1179,18 @@ fn remove_unfollowed(home: &Path, path: &Path, errors: &mut Vec<String>) {
         Ok(entries) => {
             for entry in entries {
                 match entry {
-                    Ok(entry) => remove_unfollowed(home, &entry.path(), errors),
-                    Err(err) => errors.push(err.to_string()),
+                    Ok(entry) => remove_unfollowed(home, &entry.path(), result),
+                    Err(err) => report_io_error(result, path, err),
                 }
             }
         }
         Err(err) => {
-            errors.push(format!("{}: {err}", path.display()));
+            report_io_error(result, path, err);
             return;
         }
     }
     if let Err(err) = fs::remove_dir(path) {
-        errors.push(format!("{}: {err}", path.display()));
+        report_io_error(result, path, err);
     }
 }
 
@@ -762,6 +1214,10 @@ fn empty_scan(supported: bool, root_path: &str, home_path: &str) -> DiskUsageSca
         disk_total_bytes: 0,
         disk_free_bytes: 0,
     }
+}
+
+fn modified_secs(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs())
 }
 
 fn now_ms() -> u64 {
@@ -793,9 +1249,9 @@ mod tests {
         }
     }
 
-    struct Tmp(PathBuf);
+    pub(super) struct Tmp(pub(super) PathBuf);
     impl Tmp {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self(temp_dir())
         }
     }
@@ -815,9 +1271,52 @@ mod tests {
             path: name.into(),
             size_bytes: size,
             file_count: files,
+            modified_at: None,
             kind,
             permission_denied: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_permission_denied_for_read_only_cache_contents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = Tmp::new();
+        let cache = tmp.0.join("cache");
+        fs::create_dir(&cache).unwrap();
+        let file = cache.join("mask_arm64.s");
+        fs::write(&file, b"fixture").unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = delete_user_directory(&tmp.0, &cache);
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!result.success);
+        assert!(file.is_file());
+        assert!(result.permission_denied);
+        #[cfg(target_os = "macos")]
+        assert!(result.authorization_id.is_some());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn directory_modified_at_includes_its_newest_descendant() {
+        use std::time::Duration;
+
+        let tmp = Tmp::new();
+        let parent = tmp.0.join("cache");
+        let nested = parent.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("updated");
+        fs::write(&file, vec![1; 8192]).unwrap();
+        let newer = SystemTime::now() + Duration::from_secs(86_400);
+        fs::OpenOptions::new().write(true).open(file).unwrap().set_modified(newer).unwrap();
+
+        let scan = scan(&tmp.0);
+        assert_eq!(scan.entries[0].modified_at, Some(newer.duration_since(UNIX_EPOCH).unwrap().as_secs()));
     }
 
     #[test]
@@ -842,6 +1341,22 @@ mod tests {
         assert_eq!(entries[3].kind, UsageKind::Files);
         assert_eq!(entries[4].size_bytes, 10);
         assert_eq!(entries[4].kind, UsageKind::Dirs);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_counts_allocated_hard_links_once_across_siblings() {
+        let tmp = Tmp::new();
+        fs::create_dir(tmp.0.join("a")).unwrap();
+        fs::create_dir(tmp.0.join("b")).unwrap();
+        let file = tmp.0.join("a/original");
+        fs::write(&file, vec![1; 8192]).unwrap();
+        fs::hard_link(&file, tmp.0.join("b/link")).unwrap();
+        let allocation = crate::windows_fs::file_state(&file).unwrap().allocation;
+        let result = scan(&tmp.0);
+        assert_eq!(result.size_bytes, allocation);
+        assert_eq!(result.file_count, 1);
+        assert_eq!(result.entries[0].name, "a");
     }
 
     #[cfg(unix)]

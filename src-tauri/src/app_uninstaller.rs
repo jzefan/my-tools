@@ -57,6 +57,8 @@ pub struct InstalledAppItem {
 pub struct UninstallAppTarget {
     pub app_id: String,
     pub delete_residuals: bool,
+    #[serde(default)]
+    pub residual_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +138,7 @@ fn discover_app_bundles(root: &Path, max_depth: usize) -> Vec<PathBuf> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_link(&meta) {
                 continue;
             }
             if is_app_bundle(&path) {
@@ -316,6 +318,15 @@ fn du_bytes(path: &Path) -> Option<u64> {
     Some(kb.saturating_mul(1024))
 }
 
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 { return true; }
+    }
+    meta.file_type().is_symlink()
+}
+
 fn path_size(path: &Path) -> (u64, u64) {
     if !path.exists() {
         return (0, 0);
@@ -324,7 +335,7 @@ fn path_size(path: &Path) -> (u64, u64) {
         Ok(m) => m,
         Err(_) => return (0, 0),
     };
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return (0, 0);
     }
     if meta.is_file() {
@@ -332,7 +343,9 @@ fn path_size(path: &Path) -> (u64, u64) {
     }
     let mut bytes = 0u64;
     let mut files = 0u64;
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+    for entry in WalkDir::new(path).follow_links(false).follow_root_links(false).into_iter()
+        .filter_entry(|entry| entry.metadata().is_ok_and(|meta| !is_link(&meta))).flatten()
+    {
         if let Ok(m) = fs::symlink_metadata(entry.path()) {
             if m.is_file() {
                 bytes += m.len();
@@ -344,6 +357,9 @@ fn path_size(path: &Path) -> (u64, u64) {
 }
 
 fn app_bundle_bytes(path: &Path) -> u64 {
+    #[cfg(windows)]
+    return path_size(path).0;
+    #[cfg(not(windows))]
     du_bytes(path).unwrap_or_else(|| path_size(path).0)
 }
 
@@ -356,12 +372,13 @@ fn residual_path_size(path: &Path) -> (u64, u64) {
         Ok(m) => m,
         Err(_) => return (0, 0),
     };
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return (0, 0);
     }
     if meta.is_file() {
         return (meta.len(), 1);
     }
+    #[cfg(not(windows))]
     if let Some(bytes) = du_bytes(path) {
         return (bytes, if bytes > 0 { 1 } else { 0 });
     }
@@ -433,7 +450,7 @@ fn checked_home_path(home: &Path, path: &Path) -> Result<(), String> {
         current.push(component);
         let metadata =
             fs::symlink_metadata(&current).map_err(|e| format!("{}: {}", current.display(), e))?;
-        if metadata.file_type().is_symlink() {
+        if is_link(&metadata) {
             return Err(format!("不处理符号链接: {}", current.display()));
         }
     }
@@ -623,11 +640,18 @@ fn scan_roots(home: &Path) -> Vec<ScanRoot> {
     roots
 }
 
-/// List every discovered `.app` under standard install locations.
+/// List every discovered installed app under standard install locations.
 pub fn scan_installed_apps() -> Vec<InstalledAppItem> {
-    if !cfg!(target_os = "macos") {
+    #[cfg(target_os = "windows")]
+    {
+        return win_scan_installed_apps();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
         return Vec::new();
     }
+    #[cfg(target_os = "macos")]
+    {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return Vec::new(),
@@ -705,6 +729,7 @@ pub fn scan_installed_apps() -> Vec<InstalledAppItem> {
             .then_with(|| a.name.cmp(&b.name))
     });
     apps
+    }
 }
 
 fn remove_path(path: &Path) -> Result<u64, String> {
@@ -714,7 +739,7 @@ fn remove_path(path: &Path) -> Result<u64, String> {
         app_bundle_bytes(path)
     };
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(format!("不删除符号链接: {}", path.display()));
     }
     if meta.is_file() {
@@ -740,7 +765,7 @@ fn validate_app_uninstall_path(path: &Path, home: &Path) -> Result<(), String> {
             continue;
         }
         if let Ok(meta) = fs::symlink_metadata(&current) {
-            if meta.file_type().is_symlink() {
+            if is_link(&meta) {
                 return Err(format!("不卸载符号链接路径: {}", current.display()));
             }
         }
@@ -749,13 +774,21 @@ fn validate_app_uninstall_path(path: &Path, home: &Path) -> Result<(), String> {
 }
 
 pub fn uninstall_apps(request: UninstallAppsRequest) -> UninstallAppsResult {
-    if !cfg!(target_os = "macos") {
+    #[cfg(target_os = "windows")]
+    {
+        return win_uninstall_apps(request);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = request;
         return UninstallAppsResult {
             success: false,
-            errors: vec!["软件卸载暂仅支持 macOS".into()],
+            errors: vec!["软件卸载暂仅支持 macOS 与 Windows".into()],
             ..empty_result()
         };
     }
+    #[cfg(target_os = "macos")]
+    {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => {
@@ -841,6 +874,654 @@ pub fn uninstall_apps(request: UninstallAppsRequest) -> UninstallAppsResult {
     result.freed_bytes = result.freed_app_bytes + result.freed_residual_bytes;
     result.success = result.errors.is_empty() && !result.outcomes.is_empty();
     result
+    }
+}
+
+/// Split a Windows UninstallString into `(executable, args)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_uninstall_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (exe, rest) = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close = after_open.find('"')?;
+        let exe = after_open[..close].trim().to_string();
+        let rest = after_open[close + 1..].trim();
+        (exe, rest)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let end = pos + 4;
+            let exe = trimmed[..end].trim().to_string();
+            let rest = trimmed[end..].trim();
+            (exe, rest)
+        } else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let exe = parts.next()?.trim().to_string();
+            let rest = parts.next().unwrap_or("").trim();
+            (exe, rest)
+        }
+    };
+    if exe.is_empty() {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in rest.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    Some((exe, args))
+}
+
+/// Convert `MsiExec.exe /I{GUID}` to `MsiExec.exe /X{GUID}` so uninstall runs instead of repair.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn normalize_msi_uninstall(exe: String, args: Vec<String>) -> (String, Vec<String>) {
+    let lower = exe.to_ascii_lowercase();
+    let is_msiexec = matches!(lower.rsplit(['\\', '/']).next(), Some("msiexec" | "msiexec.exe"));
+    if !is_msiexec {
+        return (exe, args);
+    }
+    let converted = args
+        .into_iter()
+        .map(|arg| {
+            if let Some(rest) = arg.strip_prefix("/I").or_else(|| arg.strip_prefix("/i")) {
+                format!("/X{rest}")
+            } else {
+                arg
+            }
+        })
+        .collect();
+    (exe, converted)
+}
+
+/// Build a one-click silent uninstall command when possible, returning `(exe, args, is_silent)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn build_silent_uninstall_command(
+    quiet_str: &str,
+    uninstall_str: &str,
+) -> Option<(String, Vec<String>, bool)> {
+    if !quiet_str.trim().is_empty() {
+        if let Some((exe, args)) = parse_uninstall_command(quiet_str) {
+            let (exe, args) = normalize_msi_uninstall(exe, args);
+            return Some((exe, args, true));
+        }
+    }
+    let (exe, args) = parse_uninstall_command(uninstall_str)?;
+    let (exe, mut args) = normalize_msi_uninstall(exe, args);
+    let lower_exe = exe.to_ascii_lowercase();
+    let file_name = lower_exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&lower_exe);
+
+    if file_name == "msiexec.exe" || file_name == "msiexec" {
+        let has_q = args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with("/q") || a.eq_ignore_ascii_case("/quiet"));
+        if !has_q {
+            args.push("/qn".into());
+        }
+        let has_norestart = args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("/norestart"));
+        if !has_norestart {
+            args.push("/norestart".into());
+        }
+        return Some((exe, args, true));
+    }
+
+    Some((exe, args, false))
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_windows_app(name: &str, publisher: &str) -> (AppOrigin, bool) {
+    let n = name.to_ascii_lowercase();
+    let p = publisher.to_ascii_lowercase();
+    let is_self = n == "my-tools" || n == "doctools" || n.starts_with("my-tools ");
+    let is_protected_sys = n.contains("microsoft edge")
+        || n.contains("webview2")
+        || n.contains("visual c++")
+        || n.contains("microsoft .net")
+        || n.contains("windows software development kit")
+        || n.contains("windows driver kit");
+    let is_system = p.contains("microsoft")
+        && (is_protected_sys
+            || n.starts_with("windows ")
+            || n.contains("directx")
+            || n.contains("runtime"));
+    let origin = if is_system {
+        AppOrigin::System
+    } else {
+        AppOrigin::User
+    };
+    let removable = !is_self && !is_system && !is_protected_sys;
+    (origin, removable)
+}
+
+#[cfg(target_os = "windows")]
+mod win_impl {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+
+    const UNINSTALL_ROOTS: &[(HKEY, &str, &str)] = &[
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM64",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM32",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKCU",
+        ),
+    ];
+
+    pub(super) struct WinAppRecord {
+        pub item: InstalledAppItem,
+        pub hive_tag: &'static str,
+        pub hive: HKEY,
+        pub subkey_path: String,
+        pub uninstall_string: String,
+        pub quiet_uninstall_string: String,
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
+        let name = to_wide(value_name);
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut size = 0u32;
+        let rc = unsafe { RegGetValueW(
+            hkey, std::ptr::null(), name.as_ptr(), flags, std::ptr::null_mut(),
+            std::ptr::null_mut(), &mut size,
+        ) };
+        if rc != ERROR_SUCCESS || size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+        let rc = unsafe { RegGetValueW(
+            hkey, std::ptr::null(), name.as_ptr(), flags, std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(), &mut size,
+        ) };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
+        let value = String::from_utf16_lossy(&buffer[..len]).trim().to_owned();
+        (!value.is_empty()).then_some(value)
+    }
+
+    fn read_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+        let name_w = to_wide(value_name);
+        let mut reg_type = 0u32;
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                (&mut data as *mut u32) as *mut u8,
+                &mut size,
+            )
+        };
+        if rc == ERROR_SUCCESS && reg_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    fn reg_key_exists(hive: HKEY, subkey: &str) -> Result<bool, String> {
+        let wide = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(hive, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc == ERROR_SUCCESS {
+            unsafe { RegCloseKey(hkey) };
+            Ok(true)
+        } else if matches!(rc, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            Ok(false)
+        } else {
+            Err(format!("无法确认卸载状态（注册表错误 {rc}）"))
+        }
+    }
+
+    fn infer_app_path(install_location: &str, display_icon: &str, uninstall_str: &str) -> String {
+        let loc = install_location.trim().trim_matches('"');
+        if !loc.is_empty() && Path::new(loc).exists() {
+            return loc.to_string();
+        }
+        for raw in [display_icon, uninstall_str] {
+            let candidate = raw.split(',').next().unwrap_or("").trim();
+            if let Some((exe, _)) = parse_uninstall_command(candidate) {
+                let p = Path::new(&exe);
+                if p.exists() {
+                    if let Some(parent) = p.parent() {
+                        let parent_s = parent.to_string_lossy();
+                        let lower = parent_s.to_ascii_lowercase();
+                        if !lower.ends_with(r"\system32") && !lower.ends_with(r"\syswow64") {
+                            return parent_s.into_owned();
+                        }
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn collect_win_residuals(app_name: &str) -> Vec<AppResidualItem> {
+        const SKIP_NAMES: &[&str] = &[
+            "microsoft",
+            "windows",
+            "temp",
+            "packages",
+            "programs",
+            "common",
+            "crashdumps",
+            "pip",
+            "npm-cache",
+        ];
+        let trimmed = app_name.trim();
+        if trimmed.len() < 3 {
+            return Vec::new();
+        }
+        let lower_name = trimmed.to_ascii_lowercase();
+        if SKIP_NAMES.contains(&lower_name.as_str()) {
+            return Vec::new();
+        }
+        let roots = [
+            (dirs::data_local_dir(), AppResidualKind::Support),
+            (dirs::data_dir(), AppResidualKind::Support),
+        ];
+        let mut residuals = Vec::new();
+        let mut seen = HashSet::new();
+        for (root, kind) in roots {
+            let Some(root) = root else { continue };
+            if crate::disk_cleaner::check_ancestors(&root).is_err() { continue; }
+            let Ok(entries) = fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                let el = entry_name.to_ascii_lowercase();
+                if SKIP_NAMES.contains(&el.as_str()) {
+                    continue;
+                }
+                if el != lower_name || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let p = entry.path();
+                if !seen.insert(p.clone()) {
+                    continue;
+                }
+                let (size_bytes, file_count) = path_size(&p);
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+                residuals.push(AppResidualItem {
+                    id: p.to_string_lossy().into_owned(),
+                    name: entry_name,
+                    path: p.to_string_lossy().into_owned(),
+                    size_bytes,
+                    file_count,
+                    kind,
+                });
+            }
+        }
+        residuals.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        residuals
+    }
+
+    pub(super) fn scan_records() -> Vec<WinAppRecord> {
+        let mut records = Vec::new();
+
+        for &(hive, base_path, hive_tag) in UNINSTALL_ROOTS {
+            let base_w = to_wide(base_path);
+            let mut root_key: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(hive, base_w.as_ptr(), 0, KEY_READ, &mut root_key) }
+                != ERROR_SUCCESS
+            {
+                continue;
+            }
+            let mut index = 0u32;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let rc = unsafe {
+                    RegEnumKeyExW(
+                        root_key,
+                        index,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != ERROR_SUCCESS {
+                    break;
+                }
+                index += 1;
+                let subkey_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let full_subkey = format!(r"{base_path}\{subkey_name}");
+                let sub_w = to_wide(&subkey_name);
+                let mut sub_key: HKEY = std::ptr::null_mut();
+                if unsafe { RegOpenKeyExW(root_key, sub_w.as_ptr(), 0, KEY_READ, &mut sub_key) }
+                    != ERROR_SUCCESS
+                {
+                    continue;
+                }
+
+                let system_component = read_reg_dword(sub_key, "SystemComponent").unwrap_or(0);
+                let parent_key = read_reg_string(sub_key, "ParentKeyName");
+                let release_type = read_reg_string(sub_key, "ReleaseType");
+                let display_name = read_reg_string(sub_key, "DisplayName");
+                let display_version =
+                    read_reg_string(sub_key, "DisplayVersion").unwrap_or_else(|| "—".into());
+                let publisher = read_reg_string(sub_key, "Publisher").unwrap_or_default();
+                let install_location =
+                    read_reg_string(sub_key, "InstallLocation").unwrap_or_default();
+                let display_icon = read_reg_string(sub_key, "DisplayIcon").unwrap_or_default();
+                let uninstall_string =
+                    read_reg_string(sub_key, "UninstallString").unwrap_or_default();
+                let quiet_uninstall_string =
+                    read_reg_string(sub_key, "QuietUninstallString").unwrap_or_default();
+                let estimated_kb = read_reg_dword(sub_key, "EstimatedSize").unwrap_or(0) as u64;
+
+                unsafe { RegCloseKey(sub_key) };
+
+                if system_component == 1 || parent_key.is_some() {
+                    continue;
+                }
+                if let Some(rt) = release_type.as_deref() {
+                    let rtl = rt.to_ascii_lowercase();
+                    if rtl.contains("update") || rtl.contains("hotfix") {
+                        continue;
+                    }
+                }
+                let Some(name) = display_name else {
+                    continue;
+                };
+                if uninstall_string.is_empty() && quiet_uninstall_string.is_empty() {
+                    continue;
+                }
+
+                let app_path = infer_app_path(&install_location, &display_icon, &uninstall_string);
+                let app_size_bytes = if estimated_kb > 0 {
+                    estimated_kb * 1024
+                } else if !install_location.is_empty() {
+                    let loc = Path::new(install_location.trim().trim_matches('"'));
+                    if loc.is_dir() && loc.components().count() >= 3 {
+                        path_size(loc).0
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let (origin, removable) = classify_windows_app(&name, &publisher);
+                let residuals = collect_win_residuals(&name);
+                let residual_size_bytes = residuals.iter().map(|r| r.size_bytes).sum();
+                let id = format!("win:{hive_tag}:{subkey_name}");
+                let category = if !publisher.is_empty() {
+                    publisher.clone()
+                } else {
+                    "应用".to_string()
+                };
+
+                records.push(WinAppRecord {
+                    item: InstalledAppItem {
+                        id,
+                        name,
+                        bundle_id: if publisher.is_empty() {
+                            subkey_name
+                        } else {
+                            publisher
+                        },
+                        version: display_version,
+                        category,
+                        app_path,
+                        app_size_bytes,
+                        residual_size_bytes,
+                        residuals,
+                        last_used_at: None,
+                        removable,
+                        origin,
+                    },
+                    hive_tag,
+                    hive,
+                    subkey_path: full_subkey,
+                    uninstall_string,
+                    quiet_uninstall_string,
+                });
+            }
+            unsafe { RegCloseKey(root_key) };
+        }
+
+        // Multiple versions or editions may share application data.
+        let mut claims = HashMap::new();
+        for record in &records {
+            let name = record.item.name.to_lowercase();
+            for base in [name.as_str(), name.split(['-', '(']).next().unwrap_or("").trim()] {
+                claims.entry(base.to_owned()).or_insert_with(HashSet::new).insert(record.item.id.clone());
+            }
+        }
+        for record in &mut records {
+            record.item.residuals.retain(|item| {
+                claims.get(&item.name.to_lowercase()).is_some_and(|ids| ids.len() == 1)
+            });
+            record.item.residual_size_bytes = record.item.residuals.iter().map(|item| item.size_bytes).sum();
+        }
+
+        records.sort_by(|a, b| {
+            b.item
+                .app_size_bytes
+                .cmp(&a.item.app_size_bytes)
+                .then_with(|| a.item.name.cmp(&b.item.name))
+        });
+        records
+    }
+
+    fn is_elevated() -> Result<bool, String> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut information = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        let ok = unsafe { GetTokenInformation(
+            token.as_raw_handle(), TokenElevation, (&mut information as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32, &mut returned,
+        ) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(information.TokenIsElevated != 0)
+    }
+
+    fn uninstall_executable(executable: &str) -> Result<PathBuf, String> {
+        let path = PathBuf::from(executable);
+        if path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            return Ok(path);
+        }
+        if executable.eq_ignore_ascii_case("msiexec") || executable.eq_ignore_ascii_case("msiexec.exe") {
+            let windows = crate::disk_cleaner::windows_directory().ok_or("无法获取 Windows 目录")?;
+            return Ok(windows.join("System32/msiexec.exe"));
+        }
+        Err("卸载程序路径无法验证，请使用 Windows 设置卸载".into())
+    }
+
+    pub(super) fn uninstall(request: UninstallAppsRequest) -> UninstallAppsResult {
+        match is_elevated() {
+            Ok(false) => {}
+            Ok(true) => return UninstallAppsResult {
+                errors: vec!["请用普通权限打开本应用卸载软件".into()], ..empty_result()
+            },
+            Err(err) => return UninstallAppsResult { errors: vec![err], ..empty_result() },
+        }
+        let records = scan_records();
+        let by_id: HashMap<String, WinAppRecord> = records
+            .into_iter()
+            .map(|r| (r.item.id.clone(), r))
+            .collect();
+        let mut result = empty_result();
+
+        let mut processed = HashSet::new();
+        for target in request.targets {
+            if !processed.insert(target.app_id.clone()) { continue; }
+            let Some(rec) = by_id.get(&target.app_id) else {
+                result.errors.push(format!("未找到软件: {}", target.app_id));
+                continue;
+            };
+            let _ = rec.hive_tag;
+            if !rec.item.removable {
+                result
+                    .errors
+                    .push(format!("系统或受保护应用不可卸载: {}", rec.item.name));
+                continue;
+            }
+            let Some((exe, args, is_silent)) =
+                build_silent_uninstall_command(&rec.quiet_uninstall_string, &rec.uninstall_string)
+            else {
+                result
+                    .errors
+                    .push(format!("无法解析卸载命令: {}", rec.item.name));
+                continue;
+            };
+
+            let executable = match uninstall_executable(&exe) {
+                Ok(path) => path,
+                Err(err) => { result.errors.push(format!("{}：{err}", rec.item.name)); continue; }
+            };
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new(executable);
+            command.args(&args);
+            if is_silent {
+                command.creation_flags(0x0800_0000);
+            }
+            let status = match command.status() {
+                Ok(status) => status,
+                Err(err) => {
+                    let hint = if err.raw_os_error() == Some(740) { "，请在 Windows 设置中卸载" } else { "" };
+                    result.errors.push(format!("无法启动「{}」的卸载程序：{err}{hint}", rec.item.name));
+                    continue;
+                }
+            };
+            if !status.success() && !matches!(status.code(), Some(1641 | 3010)) {
+                result.errors.push(format!("「{}」卸载未完成（{status}）", rec.item.name));
+                continue;
+            }
+            // Some uninstallers start a child process and return before removal finishes.
+            let mut registered = Ok(true);
+            for _ in 0..30 {
+                registered = reg_key_exists(rec.hive, &rec.subkey_path);
+                if !matches!(registered, Ok(true)) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            match registered {
+                Ok(false) => {}
+                Ok(true) => {
+                    result.errors.push(format!("「{}」的卸载尚未确认，请在 Windows 设置中查看", rec.item.name));
+                    continue;
+                }
+                Err(err) => { result.errors.push(err); continue; }
+            }
+
+            let mut freed_residual = 0u64;
+            let residual_total: u64 = rec.item.residuals.iter().map(|r| r.size_bytes).sum();
+            if target.delete_residuals {
+                let roots = [dirs::data_local_dir(), dirs::data_dir()];
+                for residual in &rec.item.residuals {
+                    let path = Path::new(&residual.path);
+                    let Some(root) = roots.iter().flatten().find(|root| path.parent() == Some(root)) else {
+                        continue;
+                    };
+                    match fs::symlink_metadata(path) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => { result.errors.push(format!("{}：{err}", path.display())); continue; }
+                    }
+                    if !target.residual_ids.contains(&residual.id) {
+                        continue;
+                    }
+                    let deleted = crate::disk_usage::delete_under_home(root, path);
+                    if deleted.success {
+                        freed_residual += residual.size_bytes;
+                    } else {
+                        result.errors.extend(deleted.errors);
+                    }
+                }
+            }
+
+            let retained = if target.delete_residuals {
+                residual_total.saturating_sub(freed_residual)
+            } else {
+                residual_total
+            };
+            let freed_app = rec.item.app_size_bytes;
+            result.freed_app_bytes += freed_app;
+            result.freed_residual_bytes += freed_residual;
+            result.retained_residual_bytes += retained;
+            result.outcomes.push(UninstalledAppOutcome {
+                app_id: rec.item.id.clone(),
+                app_name: rec.item.name.clone(),
+                freed_app_bytes: freed_app,
+                freed_residual_bytes: freed_residual,
+                retained_residual_bytes: retained,
+                deleted_residuals: target.delete_residuals,
+            });
+        }
+
+        result.freed_bytes = result.freed_app_bytes + result.freed_residual_bytes;
+        result.success = result.errors.is_empty() && !result.outcomes.is_empty();
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_scan_installed_apps() -> Vec<InstalledAppItem> {
+    win_impl::scan_records()
+        .into_iter()
+        .map(|r| r.item)
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn win_uninstall_apps(request: UninstallAppsRequest) -> UninstallAppsResult {
+    win_impl::uninstall(request)
 }
 
 #[cfg(test)]
@@ -919,6 +1600,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn prefers_chinese_localized_display_name() {
         let f = Fixture::new();
@@ -1017,5 +1699,58 @@ mod tests {
         for app in &apps {
             assert!(paths.insert(app.app_path.clone()), "duplicate {}", app.app_path);
         }
+    }
+
+    #[test]
+    fn windows_uninstall_command_parsing_and_msi_normalization() {
+        let (exe, args) =
+            parse_uninstall_command(r#""C:\Program Files\Demo App\unins000.exe" /SILENT /NORESTART"#)
+                .unwrap();
+        assert_eq!(exe, r"C:\Program Files\Demo App\unins000.exe");
+        assert_eq!(args, vec!["/SILENT", "/NORESTART"]);
+
+        let (exe2, args2) =
+            parse_uninstall_command(r"MsiExec.exe /I{12345678-ABCD-1234-ABCD-1234567890AB}")
+                .unwrap();
+        let (exe2, args2) = normalize_msi_uninstall(exe2, args2);
+        assert_eq!(exe2, "MsiExec.exe");
+        assert_eq!(args2, vec!["/X{12345678-ABCD-1234-ABCD-1234567890AB}"]);
+
+        let (origin_sys, rem_sys) =
+            classify_windows_app("Microsoft Edge WebView2 Runtime", "Microsoft Corporation");
+        assert_eq!(origin_sys, AppOrigin::System);
+        assert!(!rem_sys);
+
+        let (origin_usr, rem_usr) = classify_windows_app("7-Zip 24.08", "Igor Pavlov");
+        assert_eq!(origin_usr, AppOrigin::User);
+        assert!(rem_usr);
+
+        // Silent one-click uninstall inference
+        let (s_exe, s_args, is_silent) = build_silent_uninstall_command(
+            "",
+            r"MsiExec.exe /I{12345678-ABCD-1234-ABCD-1234567890AB}",
+        )
+        .unwrap();
+        assert_eq!(s_exe, "MsiExec.exe");
+        assert!(is_silent);
+        assert!(s_args.contains(&"/X{12345678-ABCD-1234-ABCD-1234567890AB}".to_string()));
+        assert!(s_args.contains(&"/qn".to_string()));
+
+        let (_, inno_args, inno_silent) = build_silent_uninstall_command(
+            "",
+            r#""C:\Program Files\Demo\unins000.exe""#,
+        )
+        .unwrap();
+        assert!(!inno_silent);
+        assert!(inno_args.is_empty());
+
+        let (_, nsis_args, nsis_silent) = build_silent_uninstall_command(
+            "",
+            r#""C:\Program Files\Demo\Uninstall.exe""#,
+        )
+        .unwrap();
+        assert!(!nsis_silent);
+        assert!(nsis_args.is_empty());
+        assert_eq!(classify_windows_app("Microsoft Windows Desktop Runtime - 8.0.1 (x64)", "Microsoft Corporation"), (AppOrigin::System, false));
     }
 }

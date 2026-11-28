@@ -1,4 +1,20 @@
 {
+  "app": {
+    "windows": [
+      {
+        "title": "my-tools",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 920,
+        "minHeight": 640,
+        "center": true,
+        "decorations": true,
+        "titleBarStyle": "Visible",
+        "hiddenTitle": false,
+        "shadow": true
+      }
+    ]
+  },
   "bundle": {
     "targets": [
       "nsis"

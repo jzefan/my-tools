@@ -10,12 +10,12 @@ export type CleanCategory =
   | 'trash';
 
 export interface CleanSubDetail {
+  id: string;
   path: string;
   name: string;
   size_bytes: number;
   file_count: number;
   modified_at?: number;
-  paths?: string[];
 }
 
 export interface CleanItem {
@@ -33,6 +33,8 @@ export interface CleanItem {
 }
 
 export interface DiskCleanScanResult {
+  scan_id: number;
+  system_drive: string | null;
   supported: boolean;
   total_scanned_bytes: number;
   total_safe_bytes: number;
@@ -47,7 +49,8 @@ export interface DiskCleanScanResult {
 }
 
 export interface CleanExecutionRequest {
-  item_ids: string[];
+  scan_id: number;
+  targets: { item_id: string; detail_id?: string }[];
   delete_permanently: boolean;
 }
 
@@ -65,6 +68,7 @@ export interface DiskUsageEntry {
   path: string;
   size_bytes: number;
   file_count: number;
+  modified_at: number | null;
   kind: UsageKind;
   permission_denied: boolean;
 }
@@ -86,6 +90,9 @@ export interface DiskUsageScan {
 export interface UsageDeleteResult {
   success: boolean;
   errors: string[];
+  permission_denied: boolean;
+  authorization_id: number | null;
+  cancelled: boolean;
 }
 
 export interface DiskUsageProgress {
@@ -129,6 +136,7 @@ export interface InstalledAppItem {
 export interface UninstallAppTarget {
   app_id: string;
   delete_residuals: boolean;
+  residual_ids?: string[];
 }
 
 export interface UninstallAppsRequest {
@@ -175,6 +183,8 @@ export interface DockerCleanAction {
 }
 
 export interface DockerScanResult {
+  scan_id: number | null;
+  target: string | null;
   cli_available: boolean;
   daemon_running: boolean;
   docker_path?: string | null;
@@ -186,6 +196,7 @@ export interface DockerScanResult {
 }
 
 export interface DockerCleanupRequest {
+  scan_id: number;
   action_ids: string[];
 }
 
@@ -194,4 +205,36 @@ export interface DockerCleanupResult {
   actions_run: string[];
   errors: string[];
   success: boolean;
+}
+
+export interface StartupItem {
+  id: string;
+  name: string;
+  command: string;
+  location: string;
+  enabled: boolean;
+  protected: boolean;
+}
+
+export interface SystemServiceItem {
+  name: string;
+  display_name: string;
+  description: string;
+  status: 'running' | 'stopped' | 'unknown' | string;
+  start_type: 'auto' | 'manual' | 'disabled' | 'unknown' | string;
+  recommended_disable: boolean;
+  can_restore: boolean;
+}
+
+export interface OptimizerScanResult {
+  supported: boolean;
+  platform: string;
+  startup_items: StartupItem[];
+  services: SystemServiceItem[];
+}
+
+export interface OptimizerActionResult {
+  success: boolean;
+  message: string;
+  errors: string[];
 }

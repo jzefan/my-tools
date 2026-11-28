@@ -14,8 +14,12 @@ pub mod pdf_convert;
 pub mod pdf_merge;
 pub mod pdf_watermark;
 pub mod preview_service;
+pub mod seal_export;
 pub mod system_integration;
 pub mod typing_store;
+pub mod windows_optimizer;
+#[cfg(windows)]
+mod windows_fs;
 
 use models::{
     CompressRequest, CompressResult, ConvertEngineStatus, ConvertRequest, ConvertResult,
@@ -158,6 +162,33 @@ async fn check_convert_conflicts(request: ConvertRequest) -> Result<Vec<String>,
 }
 
 #[tauri::command]
+async fn read_document_bytes(path: String) -> Result<tauri::ipc::Response, String> {
+    blocking_task(move || {
+        let path = std::path::Path::new(&path);
+        let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(extension.as_str(), "pdf" | "docx" | "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            return Err("无法读取该文件".to_string());
+        }
+        std::fs::read(path).map(tauri::ipc::Response::new)
+            .map_err(|error| format!("无法读取文件：{}", error))
+    }).await
+}
+
+#[tauri::command]
+async fn save_stamped_file(request: tauri::ipc::Request<'_>) -> Result<u64, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let output_path = request.headers().get("x-doc-tools-output")
+        .and_then(|header| STANDARD.decode(header.as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| "无效的输出路径".to_string())?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("无法读取盖章结果".to_string());
+    };
+    let data = data.clone();
+    blocking_task(move || seal_export::save_stamped_file(std::path::Path::new(&output_path), &data)).await
+}
+
+#[tauri::command]
 async fn read_pdf_for_word(path: String) -> Result<tauri::ipc::Response, String> {
     blocking_task(move || {
         let path = std::path::Path::new(&path);
@@ -188,6 +219,24 @@ async fn save_local_pdf_word(request: tauri::ipc::Request<'_>) -> Result<u64, St
 }
 
 #[tauri::command]
+async fn save_local_word_pdf(request: tauri::ipc::Request<'_>) -> Result<u64, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let output_path = request.headers().get("x-doc-tools-output")
+        .and_then(|header| STANDARD.decode(header.as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| "无效的 PDF 输出路径".to_string())?;
+    let overwrite = request.headers().get("x-doc-tools-overwrite")
+        .is_some_and(|value| value == "true");
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("无法读取 PDF 转换结果".to_string());
+    };
+    let data = data.clone();
+    blocking_task(move || {
+        pdf_convert::save_local_word_pdf(std::path::Path::new(&output_path), &data, overwrite)
+    }).await
+}
+
+#[tauri::command]
 async fn get_convert_engine_status() -> Result<ConvertEngineStatus, String> {
     blocking_task(move || Ok(pdf_convert::check_convert_engines())).await
 }
@@ -197,6 +246,7 @@ async fn pick_file_dialog(
     app: tauri::AppHandle,
     prompt: Option<String>,
     for_folder: Option<bool>,
+    extensions: Option<Vec<String>>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     blocking_task(move || {
@@ -210,8 +260,13 @@ async fn pick_file_dialog(
         let selected = if is_folder {
             dialog.blocking_pick_folder()
         } else {
-            dialog.add_filter("文档", &["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "bmp", "tiff"])
-                .blocking_pick_file()
+            let defaults = ["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "bmp", "tiff"];
+            let custom: Vec<String> = extensions.unwrap_or_default().into_iter()
+                .map(|item| item.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|item| !item.is_empty() && item.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                .collect();
+            let filters: Vec<&str> = if custom.is_empty() { defaults.to_vec() } else { custom.iter().map(String::as_str).collect() };
+            dialog.add_filter("文件", &filters).blocking_pick_file()
         };
         selected.map(|file| file.into_path().map(|path| path.to_string_lossy().into_owned())
             .map_err(|e| format!("无法读取所选路径: {}", e))).transpose()
@@ -423,19 +478,25 @@ async fn execute_disk_clean(
 }
 
 #[tauri::command]
-async fn execute_disk_clean_path(
-    path: String,
-) -> Result<disk_cleaner::CleanExecutionResult, String> {
-    blocking_task(move || {
-        let _guard = CLEANER_OPERATION
-            .lock()
-            .map_err(|_| "清理任务锁不可用".to_string())?;
-        // Do not delete conversion caches while an Office subprocess is using them.
-        let _office_guard = OFFICE_OPERATION.lock().map_err(|_| "转换任务锁不可用".to_string())?;
-
-        Ok(disk_cleaner::execute_clean_single_path(&path))
-    })
-    .await
+async fn open_windows_cleanup(app: tauri::AppHandle, target: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let url = match target.as_str() {
+            "recycle_bin" => return blocking_task(disk_cleaner::open_windows_recycle_bin).await,
+            "storage" => "ms-settings:storagesense",
+            "apps" => "ms-settings:appsfeatures",
+            _ => return Err("未知的 Windows 设置入口".into()),
+        };
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, target);
+        Err("仅 Windows 支持此功能".into())
+    }
 }
 
 #[tauri::command]
@@ -457,6 +518,7 @@ async fn uninstall_apps(
         let _guard = CLEANER_OPERATION
             .lock()
             .map_err(|_| "清理任务锁不可用".to_string())?;
+        let _office_guard = OFFICE_OPERATION.lock().map_err(|_| "转换任务锁不可用".to_string())?;
         Ok(app_uninstaller::uninstall_apps(request))
     })
     .await
@@ -465,9 +527,6 @@ async fn uninstall_apps(
 #[tauri::command]
 async fn scan_docker_reclaim() -> Result<docker_cleaner::DockerScanResult, String> {
     blocking_task(move || {
-        let _guard = CLEANER_OPERATION
-            .lock()
-            .map_err(|_| "清理任务锁不可用".to_string())?;
         Ok(docker_cleaner::scan_docker_reclaim())
     })
     .await
@@ -478,28 +537,85 @@ async fn execute_docker_cleanup(
     request: docker_cleaner::DockerCleanupRequest,
 ) -> Result<docker_cleaner::DockerCleanupResult, String> {
     blocking_task(move || {
-        let _guard = CLEANER_OPERATION
-            .lock()
-            .map_err(|_| "清理任务锁不可用".to_string())?;
         Ok(docker_cleaner::execute_docker_cleanup(request))
     })
     .await
 }
 
 #[tauri::command]
+async fn scan_system_optimizer() -> Result<windows_optimizer::OptimizerScanResult, String> {
+    blocking_task(move || Ok(windows_optimizer::scan_optimizer())).await
+}
+
+#[tauri::command]
+async fn set_startup_item_enabled(
+    id: String,
+    enabled: bool,
+) -> Result<windows_optimizer::OptimizerActionResult, String> {
+    blocking_task(move || Ok(windows_optimizer::set_startup_item_enabled(&id, enabled))).await
+}
+
+#[tauri::command]
+async fn delete_startup_item(
+    id: String,
+) -> Result<windows_optimizer::OptimizerActionResult, String> {
+    blocking_task(move || Ok(windows_optimizer::delete_startup_item(&id))).await
+}
+
+#[tauri::command]
+async fn set_windows_service_state(
+    service_name: String,
+    disable: bool,
+) -> Result<windows_optimizer::OptimizerActionResult, String> {
+    blocking_task(move || Ok(windows_optimizer::set_windows_service_state(&service_name, disable)))
+        .await
+}
+
+#[tauri::command]
+async fn batch_disable_windows_services(
+    service_names: Vec<String>,
+) -> Result<windows_optimizer::OptimizerActionResult, String> {
+    blocking_task(move || Ok(windows_optimizer::batch_disable_windows_services(&service_names)))
+        .await
+}
+
+#[tauri::command]
 async fn delete_disk_usage_path(path: String) -> Result<disk_usage::UsageDeleteResult, String> {
-    blocking_task(move || Ok(disk_usage::delete_home_directory(&path))).await
+    blocking_task(move || {
+        let _guard = CLEANER_OPERATION.lock().map_err(|_| "清理任务锁不可用".to_string())?;
+        let _office_guard = OFFICE_OPERATION.lock().map_err(|_| "转换任务锁不可用".to_string())?;
+        Ok(disk_usage::delete_home_directory(&path))
+    }).await
+}
+
+#[tauri::command]
+async fn retry_disk_usage_delete_as_admin(
+    authorization_id: u64,
+) -> Result<disk_usage::UsageDeleteResult, String> {
+    blocking_task(move || {
+        let _guard = CLEANER_OPERATION.lock().map_err(|_| "清理任务锁不可用".to_string())?;
+        let _office_guard = OFFICE_OPERATION.lock().map_err(|_| "转换任务锁不可用".to_string())?;
+        Ok(disk_usage::retry_delete_as_admin(authorization_id))
+    }).await
 }
 
 #[tauri::command]
 async fn scan_disk_usage(
     app: tauri::AppHandle,
-    path: String,
+    path: Option<String>,
 ) -> Result<disk_usage::DiskUsageScan, String> {
     let generation = USAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     blocking_task(move || {
+        let root = match path {
+            Some(path) => path,
+            None => dirs::home_dir()
+                .ok_or("无法获取用户目录")?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "无法读取用户目录路径")?,
+        };
         disk_usage::scan_disk_usage(
-            &path,
+            &root,
             &|progress| {
                 let _ = app.emit("disk-usage-progress", &progress);
             },
@@ -640,7 +756,10 @@ pub fn run() {
             convert_documents,
             check_convert_conflicts,
             read_pdf_for_word,
+            read_document_bytes,
+            save_stamped_file,
             save_local_pdf_word,
+            save_local_word_pdf,
             convert_pdf_to_images,
             get_convert_engine_status,
             pick_file_dialog,
@@ -668,12 +787,18 @@ pub fn run() {
             scan_disk_clean_items,
             scan_disk_usage,
             delete_disk_usage_path,
+            retry_disk_usage_delete_as_admin,
             execute_disk_clean,
-            execute_disk_clean_path,
+            open_windows_cleanup,
             scan_installed_apps,
             uninstall_apps,
             scan_docker_reclaim,
             execute_docker_cleanup,
+            scan_system_optimizer,
+            set_startup_item_enabled,
+            delete_startup_item,
+            set_windows_service_state,
+            batch_disable_windows_services,
             open_disk_clean_settings,
             full_disk_access_enabled,
             typing_store::typing_load_database,

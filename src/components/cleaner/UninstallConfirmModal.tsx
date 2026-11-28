@@ -26,7 +26,7 @@ export const UninstallConfirmModal: React.FC<UninstallConfirmModalProps> = ({
   useEffect(() => {
     const initial: Record<string, boolean> = {};
     for (const app of apps) {
-      initial[app.id] = true;
+      initial[app.id] = false;
     }
     setDeleteResidualsMap(initial);
   }, [apps]);
@@ -56,13 +56,18 @@ export const UninstallConfirmModal: React.FC<UninstallConfirmModalProps> = ({
       apps.map((app) => ({
         app_id: app.id,
         delete_residuals: Boolean(deleteResidualsMap[app.id]),
+        residual_ids: deleteResidualsMap[app.id] ? app.residuals.map((item) => item.id) : [],
       }))
     );
   };
 
   const handleSingleChoice = (deleteResiduals: boolean) => {
     if (!singleApp) return;
-    onConfirm([{ app_id: singleApp.id, delete_residuals: deleteResiduals }]);
+    onConfirm([{
+      app_id: singleApp.id,
+      delete_residuals: deleteResiduals,
+      residual_ids: deleteResiduals ? singleApp.residuals.map((item) => item.id) : [],
+    }]);
   };
 
   return (
@@ -189,6 +194,7 @@ export const UninstallConfirmModal: React.FC<UninstallConfirmModalProps> = ({
                       {app.residuals.map((res) => (
                         <div
                           key={res.id}
+                          title={res.path}
                           className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400"
                         >
                           <span className="flex items-center space-x-1.5 min-w-0 truncate">

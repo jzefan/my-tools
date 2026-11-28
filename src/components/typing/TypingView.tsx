@@ -601,6 +601,9 @@ function groupArticles(articles: ArticleRow[]): { book: string; articles: Articl
     .map((book) => ({ book, articles: groups.get(book) ?? [] }));
 }
 
+const articleAnchor = (id: number) => `tg-read-a-${id}`;
+const bookAnchor = (index: number) => `tg-read-b-${index}`;
+
 function ReadHub({
   articles,
   conceal,
@@ -612,6 +615,43 @@ function ReadHub({
   onConceal: (value: boolean) => void;
   onStart: (article: ArticleRow) => void;
 }) {
+  const groups = groupArticles(articles);
+  const [aim, setAim] = useState<number | null>(null);
+  const [openBook, setOpenBook] = useState<string | null>(null);
+  const aimTimer = useRef<number | null>(null);
+  const tocRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => () => {
+    if (aimTimer.current != null) window.clearTimeout(aimTimer.current);
+  }, []);
+
+  const jumpTo = (anchor: string, id: number | null) => {
+    const node = document.getElementById(anchor);
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (id == null) return;
+    setAim(id);
+    if (aimTimer.current != null) window.clearTimeout(aimTimer.current);
+    aimTimer.current = window.setTimeout(() => setAim(null), 2400);
+  };
+
+  const toggleBook = (book: string, groupIndex: number) => {
+    const next = openBook === book ? null : book;
+    setOpenBook(next);
+    jumpTo(bookAnchor(groupIndex), null);
+    if (next) {
+      window.requestAnimationFrame(() => {
+        const nav = tocRef.current;
+        const group = document.getElementById(`tg-read-toc-g-${groupIndex}`);
+        if (!nav || !group) return;
+        const navRect = nav.getBoundingClientRect();
+        const groupRect = group.getBoundingClientRect();
+        if (groupRect.bottom > navRect.bottom) nav.scrollTop += groupRect.bottom - navRect.bottom + 8;
+        else if (groupRect.top < navRect.top) nav.scrollTop -= navRect.top - groupRect.top + 8;
+      });
+    }
+  };
+
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
@@ -625,27 +665,67 @@ function ReadHub({
           onChange={(id) => onConceal(id === 'recall')}
         />
       </div>
-      {groupArticles(articles).map((group) => (
-        <div key={group.book}>
-          <div className="mb-1 text-xs text-slate-400">{group.book}</div>
-          <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
-            {group.articles.map((article) => (
-              <button
-                key={article.id}
-                type="button"
-                onClick={() => onStart(article)}
-                className="flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-900"
-              >
-                <span>
-                  <span className="block text-sm">{article.title}</span>
-                  <span className="text-[11px] text-slate-400">{[article.titleZh, `${article.sentences.length} 句`].filter(Boolean).join(' · ')}</span>
-                </span>
-                <span className="text-xs text-indigo-600">开始</span>
-              </button>
-            ))}
+      <div className="tg-read-layout">
+        <nav className="tg-read-toc" aria-label="课文目录" ref={tocRef}>
+          <div className="tg-read-toc-head">
+            <span className="tg-eyebrow">INDEX / 目录</span>
+            <span className="tg-read-toc-total">{articles.length} 篇</span>
           </div>
+          {groups.map((group, groupIndex) => (
+            <div key={group.book} id={`tg-read-toc-g-${groupIndex}`} className="tg-read-toc-group">
+              <button
+                type="button"
+                className="tg-read-toc-book"
+                aria-expanded={openBook === group.book}
+                onClick={() => toggleBook(group.book, groupIndex)}
+              >
+                <span className="tg-read-toc-book-name">{group.book}</span>
+                <small>{group.articles.length}</small>
+              </button>
+              {openBook === group.book && (
+                <div className="tg-read-toc-nums">
+                  {group.articles.map((article, index) => (
+                    <button
+                      key={article.id}
+                      type="button"
+                      className={aim === article.id ? 'is-aim' : undefined}
+                      title={`${index + 1}. ${article.title}`}
+                      aria-label={`第 ${index + 1} 篇 ${article.title}`}
+                      onClick={() => jumpTo(articleAnchor(article.id), article.id)}
+                    >
+                      {index + 1}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </nav>
+        <div className="space-y-3">
+          {groups.map((group, groupIndex) => (
+            <div key={group.book} id={bookAnchor(groupIndex)} className="tg-read-group">
+              <div className="mb-1 text-xs text-slate-400">{group.book}</div>
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                {group.articles.map((article) => (
+                  <button
+                    key={article.id}
+                    id={articleAnchor(article.id)}
+                    type="button"
+                    onClick={() => onStart(article)}
+                    className={`tg-read-row flex w-full items-center justify-between px-3 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-900${aim === article.id ? ' is-aim' : ''}`}
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm">{article.title}</span>
+                      <span className="text-[11px] text-slate-400">{[article.titleZh, `${article.sentences.length} 句`].filter(Boolean).join(' · ')}</span>
+                    </span>
+                    <span className="ml-3 shrink-0 text-xs text-indigo-600">开始</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
-      ))}
+      </div>
     </div>
   );
 }
