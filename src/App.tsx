@@ -466,6 +466,7 @@ export function App() {
                   <WatermarkView
                     key={launchContext?.initial_paths?.[0] || 'default_watermark'}
                     initialFile={launchContext?.initial_paths?.[0]}
+                    isActive={isDocsActive && docsTab === 'watermark'}
                   />
                 </TabErrorBoundary>
               </div>

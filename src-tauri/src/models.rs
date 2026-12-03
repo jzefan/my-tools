@@ -91,6 +91,8 @@ pub struct WatermarkAnalysis {
     pub text_watermarks: Vec<WatermarkCandidate>,
     pub xobject_watermarks: Vec<String>,
     pub has_annotation_watermarks: bool,
+    #[serde(default)]
+    pub is_scanned_pdf: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -101,6 +103,8 @@ pub struct WatermarkRemoveRequest {
     pub target_xobjects: Vec<String>,
     pub remove_annotations: bool,
     pub case_sensitive: bool,
+    #[serde(default)]
+    pub remove_light_image_watermark: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

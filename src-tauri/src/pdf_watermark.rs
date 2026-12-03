@@ -1,9 +1,14 @@
 use crate::models::{
     OperationResult, WatermarkAnalysis, WatermarkCandidate, WatermarkRemoveRequest,
 };
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use image::codecs::jpeg::JpegEncoder;
+use image::DynamicImage;
 use lopdf::content::{Content, Operation};
 use lopdf::{Document, Object};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 
 pub fn analyze_pdf_watermarks(file_path: &str) -> Result<WatermarkAnalysis, String> {
@@ -23,6 +28,7 @@ pub fn analyze_pdf_watermarks(file_path: &str) -> Result<WatermarkAnalysis, Stri
     let mut text_freq_map: HashMap<String, (u32, HashSet<u32>)> = HashMap::new();
     let mut form_xobjects_map: HashMap<String, HashSet<u32>> = HashMap::new();
     let mut has_annotation_watermarks = false;
+    let mut has_any_text = false;
 
     for (&page_num, &page_id) in &pages {
         // 1. Analyze Content Streams
@@ -33,6 +39,9 @@ pub fn analyze_pdf_watermarks(file_path: &str) -> Result<WatermarkAnalysis, Stri
                     let extracted = extract_text_from_op(op);
                     for text in extracted {
                         let cleaned = text.trim();
+                        if !cleaned.is_empty() {
+                            has_any_text = true;
+                        }
                         if cleaned.chars().count() >= 2 && cleaned.chars().count() <= 60 {
                             let entry = text_freq_map
                                 .entry(cleaned.to_string())
@@ -125,11 +134,21 @@ pub fn analyze_pdf_watermarks(file_path: &str) -> Result<WatermarkAnalysis, Stri
         .map(|(name, _)| name)
         .collect();
 
+    let has_image_xobjects = doc.objects.values().any(|obj| {
+        if let Object::Stream(stream) = obj {
+            matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(st)) if st == b"Image")
+        } else {
+            false
+        }
+    });
+    let is_scanned_pdf = !has_any_text && has_image_xobjects;
+
     Ok(WatermarkAnalysis {
         total_pages,
         text_watermarks: candidates,
         xobject_watermarks: xobject_candidates,
         has_annotation_watermarks,
+        is_scanned_pdf,
     })
 }
 
@@ -164,6 +183,7 @@ pub fn remove_pdf_watermarks(request: WatermarkRemoveRequest) -> Result<Operatio
     let mut removed_text_count = 0;
     let mut removed_xobject_count = 0;
     let mut removed_annot_count = 0;
+    let mut removed_image_count = 0;
 
     for (&_page_num, &page_id) in &pages {
         // 1. Process Content Stream operations
@@ -329,16 +349,51 @@ pub fn remove_pdf_watermarks(request: WatermarkRemoveRequest) -> Result<Operatio
         }
     }
 
+    if request.remove_light_image_watermark {
+        let image_ids: Vec<lopdf::ObjectId> = doc
+            .objects
+            .iter()
+            .filter_map(|(&id, obj)| {
+                if let Object::Stream(stream) = obj {
+                    if matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(st)) if st == b"Image")
+                    {
+                        return Some(id);
+                    }
+                }
+                None
+            })
+            .collect();
+
+        for img_id in image_ids {
+            if let Ok(Object::Stream(stream)) = doc.get_object_mut(img_id) {
+                if clean_light_watermark_in_image_stream(stream) {
+                    removed_image_count += 1;
+                }
+            }
+        }
+    }
+
     doc.compress();
     doc.save(&request.output_path)
         .map_err(|e| format!("无法保存去水印后的 PDF: {}", e))?;
 
-    let total_removed = removed_text_count + removed_xobject_count + removed_annot_count;
+    let total_removed =
+        removed_text_count + removed_xobject_count + removed_annot_count + removed_image_count;
     let message = if total_removed > 0 {
-        format!(
-            "水印清除完成！已清除 {} 处文字水印，{} 处图层/XObject，{} 个批注水印",
-            removed_text_count, removed_xobject_count, removed_annot_count
-        )
+        let mut parts = Vec::new();
+        if removed_text_count > 0 {
+            parts.push(format!("{} 处文字水印", removed_text_count));
+        }
+        if removed_xobject_count > 0 {
+            parts.push(format!("{} 处图层/XObject", removed_xobject_count));
+        }
+        if removed_annot_count > 0 {
+            parts.push(format!("{} 个批注水印", removed_annot_count));
+        }
+        if removed_image_count > 0 {
+            parts.push(format!("{} 张扫描页浅色水印", removed_image_count));
+        }
+        format!("水印清除完成！已清除 {}", parts.join("，"))
     } else {
         "已处理完成，未发现匹配的目标水印元素或已无残留".to_string()
     };
@@ -351,8 +406,177 @@ pub fn remove_pdf_watermarks(request: WatermarkRemoveRequest) -> Result<Operatio
             "removed_text_count": removed_text_count,
             "removed_xobject_count": removed_xobject_count,
             "removed_annot_count": removed_annot_count,
+            "removed_image_count": removed_image_count,
         })),
     })
+}
+
+/// Whitens light-gray watermark pixels in a PDF image stream.
+/// Returns true if any pixel was modified and the stream was updated.
+fn clean_light_watermark_in_image_stream(stream: &mut lopdf::Stream) -> bool {
+    let bpc = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .unwrap_or(8);
+    if bpc != 8 {
+        return false;
+    }
+
+    let is_dct = matches!(stream.dict.get(b"Filter"), Ok(Object::Name(f)) if f == b"DCTDecode");
+
+    if is_dct {
+        let Ok(img) = image::load_from_memory(&stream.content) else {
+            return false;
+        };
+        let (changed, updated) = match img {
+            DynamicImage::ImageRgb8(mut rgb) => {
+                let changed = whiten_light_gray_rgb(rgb.as_mut());
+                (changed, DynamicImage::ImageRgb8(rgb))
+            }
+            DynamicImage::ImageLuma8(mut gray) => {
+                let changed = whiten_light_gray_luma(gray.as_mut());
+                (changed, DynamicImage::ImageLuma8(gray))
+            }
+            other => {
+                let mut rgb = other.to_rgb8();
+                let changed = whiten_light_gray_rgb(rgb.as_mut());
+                (changed, DynamicImage::ImageRgb8(rgb))
+            }
+        };
+        if !changed {
+            return false;
+        }
+        let mut jpeg_buf = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 90);
+        if encoder
+            .encode(
+                updated.as_bytes(),
+                updated.width(),
+                updated.height(),
+                updated.color().into(),
+            )
+            .is_ok()
+            && !jpeg_buf.is_empty()
+        {
+            stream.content = jpeg_buf;
+            stream.dict.set(
+                "ColorSpace",
+                Object::Name(if updated.color().channel_count() == 1 {
+                    b"DeviceGray".to_vec()
+                } else {
+                    b"DeviceRGB".to_vec()
+                }),
+            );
+            stream.dict.remove(b"DecodeParms");
+            stream.dict.remove(b"Decode");
+            return true;
+        }
+        return false;
+    }
+
+    let width = stream
+        .dict
+        .get(b"Width")
+        .ok()
+        .and_then(|w| w.as_i64().ok())
+        .unwrap_or(0) as u64;
+    let height = stream
+        .dict
+        .get(b"Height")
+        .ok()
+        .and_then(|h| h.as_i64().ok())
+        .unwrap_or(0) as u64;
+    if width == 0 || height == 0 {
+        return false;
+    }
+
+    let Ok(mut raw) = stream.decompressed_content() else {
+        return false;
+    };
+
+    let pixel_count = (width * height) as usize;
+    let changed = if raw.len() == pixel_count * 3 {
+        whiten_light_gray_rgb(&mut raw)
+    } else if raw.len() == pixel_count {
+        whiten_light_gray_luma(&mut raw)
+    } else {
+        return false;
+    };
+
+    if !changed {
+        return false;
+    }
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(&raw).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            stream.content = compressed;
+            stream
+                .dict
+                .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            stream.dict.remove(b"DecodeParms");
+            return true;
+        }
+    }
+    false
+}
+
+fn whiten_light_gray_rgb(pixels: &mut [u8]) -> bool {
+    let mut modified = false;
+    for chunk in pixels.chunks_exact_mut(3) {
+        let (r, g, b) = (chunk[0], chunk[1], chunk[2]);
+        let min_c = r.min(g).min(b);
+        let max_c = r.max(g).max(b);
+        if min_c >= 222 && max_c < 255 && (max_c - min_c) <= 18 {
+            chunk[0] = 255;
+            chunk[1] = 255;
+            chunk[2] = 255;
+            modified = true;
+        }
+    }
+    modified
+}
+
+fn whiten_light_gray_luma(pixels: &mut [u8]) -> bool {
+    let mut modified = false;
+    for p in pixels.iter_mut() {
+        if *p >= 222 && *p < 255 {
+            *p = 255;
+            modified = true;
+        }
+    }
+    modified
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitens_light_gray_watermark_without_touching_content() {
+        let mut rgb = vec![
+            231, 231, 231, // diagonal watermark -> whitened
+            217, 217, 214, // darker gray heading box -> preserved
+            30, 30, 30,    // dark text -> preserved
+            255, 255, 255, // pure white -> unchanged
+        ];
+        assert!(whiten_light_gray_rgb(&mut rgb));
+        assert_eq!(
+            rgb,
+            vec![
+                255, 255, 255,
+                217, 217, 214,
+                30, 30, 30,
+                255, 255, 255,
+            ]
+        );
+
+        let mut luma = vec![231, 217, 30, 255];
+        assert!(whiten_light_gray_luma(&mut luma));
+        assert_eq!(luma, vec![255, 217, 30, 255]);
+    }
 }
 
 fn extract_text_from_op(op: &Operation) -> Vec<String> {

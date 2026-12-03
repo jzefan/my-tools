@@ -173,6 +173,7 @@ fn test_watermark_analysis_and_removal() {
         target_xobjects: vec![],
         remove_annotations: true,
         case_sensitive: false,
+        remove_light_image_watermark: false,
     };
 
     let rem_res = remove_pdf_watermarks(remove_req);

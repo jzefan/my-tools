@@ -78,6 +78,7 @@ export interface WatermarkAnalysis {
   text_watermarks: WatermarkCandidate[];
   xobject_watermarks: string[];
   has_annotation_watermarks: boolean;
+  is_scanned_pdf?: boolean;
 }
 
 export interface WatermarkRemoveRequest {
@@ -87,6 +88,7 @@ export interface WatermarkRemoveRequest {
   target_xobjects: string[];
   remove_annotations: boolean;
   case_sensitive: boolean;
+  remove_light_image_watermark?: boolean;
 }
 
 export interface OperationResult {

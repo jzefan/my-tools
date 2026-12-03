@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   Sparkles,
   Search,
@@ -9,19 +10,22 @@ import {
   Tag,
   ShieldCheck,
   Check,
+  FolderOpen,
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, isTauriEnvironment } from '../services/api';
 import { OperationResult, WatermarkAnalysis, WatermarkCandidate } from '../types';
 import { generateDefaultOutputPath } from '../utils/format';
 import { OperationStatusBanner } from './common/OperationStatusBanner';
 
 interface WatermarkViewProps {
   initialFile?: string;
+  isActive?: boolean;
 }
 
-export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => {
+export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile, isActive = true }) => {
   const [inputPath, setInputPath] = useState(initialFile || '');
   const [outputPath, setOutputPath] = useState('');
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   // Scanning & Analysis
   const [isScanning, setIsScanning] = useState(false);
@@ -33,26 +37,97 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
   const [newTextCustom, setNewTextCustom] = useState('');
   const [removeAnnotations, setRemoveAnnotations] = useState(true);
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [removeLightImageWatermark, setRemoveLightImageWatermark] = useState(false);
 
   // Operation execution
   const [isRemoving, setIsRemoving] = useState(false);
   const [result, setResult] = useState<OperationResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (initialFile) {
-      handleSelectFile(initialFile);
-    }
-  }, [initialFile]);
-
-  const handleSelectFile = (path: string) => {
+  const handleSelectFile = useCallback((path: string) => {
     setInputPath(path);
     setOutputPath(generateDefaultOutputPath(path, 'clean'));
     setAnalysis(null);
     setTargetTexts([]);
     setTargetXObjects([]);
+    setRemoveLightImageWatermark(false);
     setResult(null);
     setErrorMessage(null);
+  }, []);
+
+  useEffect(() => {
+    if (initialFile) {
+      handleSelectFile(initialFile);
+    }
+  }, [initialFile, handleSelectFile]);
+
+  useEffect(() => {
+    if (!isActive || !isTauriEnvironment()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setIsDraggingOver(true);
+          return;
+        }
+        if (event.payload.type === 'leave') {
+          setIsDraggingOver(false);
+          return;
+        }
+        if (event.payload.type !== 'drop') return;
+        setIsDraggingOver(false);
+        const pdfPath = event.payload.paths.find((p) => /\.pdf$/i.test(p));
+        if (pdfPath) {
+          handleSelectFile(pdfPath);
+        } else if (event.payload.paths.length > 0) {
+          setErrorMessage('仅支持 PDF 文件');
+        }
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isActive, handleSelectFile]);
+
+  const handleBrowseFile = async () => {
+    try {
+      const selected = await api.pickFileDialog('选择 PDF 文件', false, ['pdf']);
+      if (selected) {
+        handleSelectFile(selected);
+      }
+    } catch (err: any) {
+      setErrorMessage(typeof err === 'string' ? err : err?.message || '选择文件失败');
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!isDraggingOver) setIsDraggingOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    if (isTauriEnvironment()) return;
+    const files = Array.from(e.dataTransfer.files);
+    const pdfFile = files.find((file) => /\.pdf$/i.test(file.name));
+    if (pdfFile) {
+      handleSelectFile(`/workspace/documents/${pdfFile.name}`);
+    } else if (files.length > 0) {
+      setErrorMessage('仅支持 PDF 文件');
+    }
   };
 
   // Perform auto-scan
@@ -73,6 +148,9 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
       const detected = data.text_watermarks.map((c) => c.text);
       setTargetTexts(detected);
       setTargetXObjects(data.xobject_watermarks);
+      if (data.is_scanned_pdf) {
+        setRemoveLightImageWatermark(true);
+      }
     } catch (err: any) {
       setErrorMessage(typeof err === 'string' ? err : err?.message || '水印扫描失败');
     } finally {
@@ -115,8 +193,22 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
       setErrorMessage('请选择 PDF 文件');
       return;
     }
-    if (targetTexts.length === 0 && targetXObjects.length === 0 && !removeAnnotations) {
-      setErrorMessage('请至少添加或勾选一个需要去除的水印关键词或图层');
+    const pendingCustom = newTextCustom.trim();
+    const effectiveTargetTexts =
+      pendingCustom && !targetTexts.includes(pendingCustom)
+        ? [...targetTexts, pendingCustom]
+        : targetTexts;
+    if (pendingCustom) {
+      setTargetTexts(effectiveTargetTexts);
+      setNewTextCustom('');
+    }
+    if (
+      effectiveTargetTexts.length === 0 &&
+      targetXObjects.length === 0 &&
+      !removeAnnotations &&
+      !removeLightImageWatermark
+    ) {
+      setErrorMessage('请至少添加或勾选一个需要去除的水印关键词或选项');
       return;
     }
     if (!outputPath.trim()) {
@@ -133,10 +225,11 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
       const res = await api.removeWatermarks({
         input_path: inputPath.trim(),
         output_path: outputPath.trim(),
-        target_texts: targetTexts,
+        target_texts: effectiveTargetTexts,
         target_xobjects: targetXObjects,
         remove_annotations: removeAnnotations,
         case_sensitive: caseSensitive,
+        remove_light_image_watermark: removeLightImageWatermark,
       });
 
       const elapsed = Date.now() - startTime;
@@ -175,7 +268,16 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
         </div>
 
         {/* File Input Card */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+        <div
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={`rounded-2xl p-5 shadow-xs space-y-4 border transition-colors ${
+            isDraggingOver
+              ? 'bg-amber-50/40 dark:bg-amber-950/20 border-amber-400 dark:border-amber-500'
+              : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800'
+          }`}
+        >
           <div className="flex items-center justify-between">
             <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
               目标 PDF 文件
@@ -192,14 +294,22 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
             )}
           </div>
 
-          <div>
+          <div className="flex items-center space-x-2">
             <input
               type="text"
               value={inputPath}
               onChange={(e) => handleSelectFile(e.target.value)}
-              placeholder="输入或粘贴 PDF 文件路径"
-              className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-1 focus:ring-amber-500 font-mono"
+              placeholder="输入、粘贴或拖拽 PDF 文件"
+              className="flex-1 min-w-0 px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 focus:outline-hidden focus:ring-1 focus:ring-amber-500 font-mono"
             />
+            <button
+              type="button"
+              onClick={handleBrowseFile}
+              className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium flex items-center space-x-1.5 transition-colors cursor-pointer shrink-0"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>选择文件</span>
+            </button>
           </div>
         </div>
 
@@ -236,7 +346,9 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
 
               {analysis.text_watermarks.length === 0 ? (
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-slate-400 text-xs text-center">
-                  未检测到重复文字水印，可手动添加关键词
+                  {analysis.is_scanned_pdf
+                    ? '扫描版 PDF 无文字图层，已自动勾选「清除扫描件浅色水印」'
+                    : '未检测到重复文字水印，可手动添加关键词'}
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-2">
@@ -343,7 +455,7 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
           </div>
 
           {/* Removal Options */}
-          <div className="flex items-center space-x-5 pt-1 text-xs text-slate-600 dark:text-slate-300">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-xs text-slate-600 dark:text-slate-300">
             <label className="flex items-center space-x-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -362,6 +474,16 @@ export const WatermarkView: React.FC<WatermarkViewProps> = ({ initialFile }) => 
                 className="rounded text-amber-600 focus:ring-amber-500"
               />
               <span>区分大小写</span>
+            </label>
+
+            <label className="flex items-center space-x-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeLightImageWatermark}
+                onChange={(e) => setRemoveLightImageWatermark(e.target.checked)}
+                className="rounded text-amber-600 focus:ring-amber-500"
+              />
+              <span>清除扫描件浅色水印</span>
             </label>
           </div>
         </div>
