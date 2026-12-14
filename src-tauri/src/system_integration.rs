@@ -10,9 +10,15 @@ pub fn check_status() -> IntegrationStatus {
     let service_path = home.join("Library/Services").join(WORKFLOW_NAME);
     let macos_service_installed = cfg!(target_os = "macos") && service_path.exists();
 
+    #[cfg(feature = "plugin-docs")]
     let ghostscript_available = crate::pdf_compress::check_ghostscript_available();
+    #[cfg(not(feature = "plugin-docs"))]
+    let ghostscript_available = false;
 
+    #[cfg(feature = "plugin-docs")]
     let soffice_available = crate::pdf_convert::get_soffice_cmd().is_some();
+    #[cfg(not(feature = "plugin-docs"))]
+    let soffice_available = false;
 
     let textutil_available = cfg!(target_os = "macos") && Path::new("/usr/bin/textutil").exists();
 

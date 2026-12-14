@@ -75,10 +75,8 @@ function pickWebFile(accept = '.pdf,.docx,.doc,.png,.jpg,.jpeg,.webp'): Promise<
   });
 }
 
-function triggerWebDownload(filename: string, bytes: Uint8Array, mime = 'application/octet-stream'): void {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: mime });
+function triggerWebDownload(filename: string, data: Uint8Array | Blob, mime = 'application/octet-stream'): void {
+  const blob = data instanceof Blob ? data : new Blob([new Uint8Array(data).buffer], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -177,6 +175,18 @@ export const api = {
       };
     }
     return await invoke<CompressResult>('compress_pdf_file', { request });
+  },
+
+  saveCompressedImage: async (filename: string, blob: Blob): Promise<string | null> => {
+    if (!isTauriEnvironment()) {
+      triggerWebDownload(filename, blob);
+      return null;
+    }
+    const name = new TextEncoder().encode(filename);
+    const nameHeader = btoa(Array.from(name, (byte) => String.fromCharCode(byte)).join(''));
+    return await invoke<string | null>('save_compressed_image', new Uint8Array(await blob.arrayBuffer()), {
+      headers: { 'x-doc-tools-image-name': nameHeader },
+    });
   },
 
   analyzeWatermarks: async (path: string): Promise<WatermarkAnalysis> => {

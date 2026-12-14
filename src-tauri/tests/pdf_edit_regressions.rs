@@ -1,3 +1,5 @@
+#![cfg(all(feature = "plugin-paper", feature = "plugin-docs"))]
+
 use doc_tools_lib::paper_service::{PageEditItem, ReorderPagesRequest, export_edited_pdf_pages};
 use lopdf::{Document, Object, Stream, dictionary};
 use std::{fs, path::PathBuf};

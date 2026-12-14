@@ -1,3 +1,5 @@
+#![cfg(feature = "plugin-docs")]
+
 use doc_tools_lib::models::{CompressRequest, MergeItem, MergeRequest, WatermarkRemoveRequest};
 use doc_tools_lib::pdf_compress::compress_pdf;
 use doc_tools_lib::pdf_convert::convert_single_pdf_to_word;

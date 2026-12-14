@@ -54,19 +54,16 @@ const lucideDummy = 'data:text/javascript;base64,' + Buffer.from(`
 `).toString('base64');
 
 const mediaTypesUrl = moduleUrl('../src/types/media.ts');
-const suitesTypesUrl = moduleUrl('../src/suites/types.ts', {
-  'lucide-react': lucideDummy,
-});
 
 const mediaApiUrl = moduleUrl('../src/services/mediaApi.ts', {
   '@tauri-apps/api/core': tauriDummy,
   '../types/media': mediaTypesUrl,
 });
 
-const registryUrl = moduleUrl('../src/suites/registry.ts', {
+const manifestUrl = moduleUrl('../src/plugins/media/manifest.ts', {
   'lucide-react': lucideDummy,
-  './types': suitesTypesUrl,
 });
+const launchUrl = moduleUrl('../src/plugins/launch.ts');
 
 const { PLATFORM_METAS } = await import(mediaTypesUrl);
 const {
@@ -77,7 +74,8 @@ const {
   PRESET_CANNED_REPLIES,
   PRESET_KEYWORD_RULES,
 } = await import(mediaApiUrl);
-const { MEDIA_SUITE, ALL_SUITES, resolveLaunchTarget } = await import(registryUrl);
+const { plugin: MEDIA_SUITE } = await import(manifestUrl);
+const { resolveFromPlugins } = await import(launchUrl);
 
 test('Platform presets metadata covers all platforms with labels and constraints', () => {
   const expectedPlatforms = [
@@ -126,10 +124,10 @@ test('Suite registration exposes MEDIA_SUITE and integrates into ALL_SUITES', ()
     'media_tools',
   ]);
 
-  const found = ALL_SUITES.find((s) => s.id === 'media');
-  assert.ok(found, 'ALL_SUITES must include MEDIA_SUITE');
+  const catalog = fs.readFileSync(new URL('../src/plugins/catalog.ts', import.meta.url), 'utf8');
+  assert.match(catalog, /MEDIA_SUITE/);
 
-  const resolved = resolveLaunchTarget('media_accounts');
+  const resolved = resolveFromPlugins([MEDIA_SUITE], 'media_accounts');
   assert.equal(resolved.suiteId, 'media');
   assert.equal(resolved.tab, 'media_accounts');
 });
@@ -392,15 +390,23 @@ test('Media UI suite files and component integrations exist and compile cleanly'
     assert.ok(transpiled.outputText.length > 0, `Transpiled output for ${relPath} should not be empty`);
   }
 
-  // Verify App.tsx and HomeView.tsx contain media suite references
   const appSource = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.ok(appSource.includes("import('./components/media/MediaView')"));
-  assert.ok(appSource.includes("isOpen('media')"));
+  assert.ok(appSource.includes('SuiteSlot'));
+  assert.equal(appSource.includes("import('./components/media/MediaView')"), false);
+  assert.equal(appSource.includes("isOpen('media')"), false);
+
+  const manifest = fs.readFileSync(new URL('../src/plugins/media/manifest.ts', import.meta.url), 'utf8');
+  assert.match(manifest, /id: 'media'/);
+  assert.match(manifest, /productName: 'MediaDesk'/);
+  assert.match(manifest, /多平台短视频与图文一键分发、账号矩阵与互动管理/);
+  assert.match(manifest, /import\('\.\/host'\)/);
+
+  const host = fs.readFileSync(new URL('../src/plugins/media/host.tsx', import.meta.url), 'utf8');
+  assert.match(host, /MediaView/);
 
   const homeSource = fs.readFileSync(new URL('../src/components/home/HomeView.tsx', import.meta.url), 'utf8');
-  assert.ok(homeSource.includes("suite.id === 'media'"));
-  assert.ok(homeSource.includes('多平台短视频与图文一键分发、账号矩阵与互动管理'));
+  assert.match(homeSource, /suite\.summary/);
 
   const sidebarSource = fs.readFileSync(new URL('../src/components/Sidebar.tsx', import.meta.url), 'utf8');
-  assert.ok(sidebarSource.includes("enabledSuites[0].id === 'media'"));
+  assert.match(sidebarSource, /productName/);
 });

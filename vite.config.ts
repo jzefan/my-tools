@@ -48,17 +48,54 @@ function pdfjsResources(): Plugin {
 
 const host = process.env.TAURI_DEV_HOST;
 
+// Keep this order aligned with src/plugins/catalog.ts.
+const PLUGIN_IDS = ['docs', 'cleaner', 'netdisk', 'typing', 'paper', 'media'] as const;
+
+function enabledPluginIds(target: string): string[] {
+  if (!target || target === 'all') return [...PLUGIN_IDS];
+  const known = new Set<string>(PLUGIN_IDS);
+  const enabled = target.split(',').map((part) => part.trim()).filter((id) => known.has(id));
+  return enabled.length > 0 ? enabled : ['docs'];
+}
+
+function suiteRegistry(enabled: string[]): Plugin {
+  const virtualId = 'virtual:suites';
+  const resolved = '\0virtual:suites';
+  return {
+    name: 'suite-registry',
+    resolveId(id) {
+      if (id === virtualId) return resolved;
+    },
+    load(id) {
+      if (id !== resolved) return;
+      const imports = enabled.map((pluginId, index) => {
+        const file = path.resolve('src/plugins', pluginId, 'manifest.ts');
+        return `import { plugin as plugin${index} } from ${JSON.stringify(file)};`;
+      });
+      return `${imports.join('\n')}\nexport const plugins = [${enabled.map((_, index) => `plugin${index}`).join(', ')}];\n`;
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
-  const suiteModes = ['docs', 'paper', 'cleaner', 'netdisk', 'typing', 'media'];
-  const suiteTarget = suiteModes.includes(mode) ? mode : 'all';
-  process.env.VITE_SUITE_TARGET = suiteTarget;
+  const suiteModes = new Set<string>(PLUGIN_IDS);
+  const requested = process.env.SUITES;
+  const suiteTarget = suiteModes.has(mode) ? mode : (requested || 'all');
+  const enabled = enabledPluginIds(suiteTarget);
+  process.env.VITE_SUITE_TARGET = enabled.length === PLUGIN_IDS.length ? 'all' : enabled.join(',');
 
   return {
     define: {
-      'import.meta.env.VITE_SUITE_TARGET': JSON.stringify(suiteTarget),
+      'import.meta.env.VITE_SUITE_TARGET': JSON.stringify(process.env.VITE_SUITE_TARGET),
     },
-    plugins: [react(), tailwindcss(), pdfjsResources(), netdiskDevProxy()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      suiteRegistry(enabled),
+      ...(enabled.some((id) => id === 'docs' || id === 'paper') ? [pdfjsResources()] : []),
+      ...(enabled.includes('netdisk') ? [netdiskDevProxy()] : []),
+    ],
 
     // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
     //

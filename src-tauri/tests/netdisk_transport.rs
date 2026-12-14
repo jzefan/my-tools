@@ -1,3 +1,5 @@
+#![cfg(feature = "plugin-netdisk")]
+
 use doc_tools_lib::netdisk_service::{SearchRequest, fetch};
 use std::{
     io::{Read, Write},

@@ -1,35 +1,59 @@
+#[cfg(feature = "plugin-cleaner")]
 pub mod app_uninstaller;
+#[cfg(feature = "plugin-docs")]
 pub mod cli_merge;
+pub mod command_util;
+#[cfg(feature = "plugin-cleaner")]
 pub mod disk_cleaner;
+#[cfg(feature = "plugin-cleaner")]
 pub mod disk_usage;
+#[cfg(feature = "plugin-cleaner")]
 pub mod docker_cleaner;
+#[cfg(feature = "plugin-cleaner")]
 pub mod macos_privacy;
+#[cfg(feature = "plugin-media")]
 pub mod media_publisher;
 pub mod fs_service;
+#[cfg(feature = "plugin-docs")]
+mod image_export;
 pub mod models;
+#[cfg(feature = "plugin-netdisk")]
 pub mod netdisk_service;
+#[cfg(feature = "plugin-paper")]
 pub mod paper_service;
+#[cfg(feature = "plugin-docs")]
 pub mod pdf_compress;
+#[cfg(feature = "plugin-docs")]
 pub mod pdf_convert;
+#[cfg(feature = "plugin-docs")]
 pub mod pdf_merge;
+#[cfg(feature = "plugin-docs")]
 pub mod pdf_watermark;
+#[cfg(feature = "plugin-docs")]
 pub mod preview_service;
+#[cfg(feature = "plugin-docs")]
 pub mod seal_export;
 pub mod system_integration;
+#[cfg(feature = "plugin-typing")]
 pub mod typing_store;
+#[cfg(feature = "plugin-cleaner")]
 pub mod windows_optimizer;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "plugin-cleaner"))]
 mod windows_fs;
 
+use models::{DirContent, FileItem, LaunchContext, QuickPath};
+#[cfg(any(feature = "plugin-docs", feature = "plugin-paper"))]
+use models::OperationResult;
+#[cfg(feature = "plugin-docs")]
 use models::{
     CompressRequest, CompressResult, ConvertEngineStatus, ConvertRequest, ConvertResult,
-    DirContent, DocumentPreviewData, FileItem, InsertPagesRequest, IntegrationStatus,
-    LaunchContext, MergeRequest, OperationResult, PdfToImageRequest, QuickPath, WatermarkAnalysis,
-    WatermarkRemoveRequest,
+    DocumentPreviewData, InsertPagesRequest, IntegrationStatus, MergeRequest, PdfToImageRequest,
+    WatermarkAnalysis, WatermarkRemoveRequest,
 };
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(feature = "plugin-cleaner")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{Emitter, Manager, State};
 
@@ -47,9 +71,13 @@ async fn blocking_task<T: Send + 'static>(
         .map_err(|e| format!("后台任务失败: {}", e))?
 }
 
+#[cfg(feature = "plugin-cleaner")]
 static CLEANER_OPERATION: Mutex<()> = Mutex::new(());
+#[cfg(feature = "plugin-cleaner")]
 static USAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "plugin-docs", feature = "plugin-paper", feature = "plugin-cleaner"))]
 static OFFICE_OPERATION: Mutex<()> = Mutex::new(());
+#[cfg(feature = "plugin-paper")]
 static PAPER_LIBRARY_OPERATION: Mutex<()> = Mutex::new(());
 
 #[tauri::command]
@@ -98,6 +126,7 @@ async fn get_file_info(path: String) -> Result<FileItem, String> {
     blocking_task(move || fs_service::get_file_metadata(&path)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn merge_files(request: MergeRequest) -> Result<OperationResult, String> {
     blocking_task(move || {
@@ -110,6 +139,7 @@ async fn merge_files(request: MergeRequest) -> Result<OperationResult, String> {
     .await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn insert_pages_into_pdf(request: InsertPagesRequest) -> Result<OperationResult, String> {
     blocking_task(move || {
@@ -122,21 +152,25 @@ async fn insert_pages_into_pdf(request: InsertPagesRequest) -> Result<OperationR
     .await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn convert_pdf_to_images(request: PdfToImageRequest) -> Result<OperationResult, String> {
     blocking_task(move || pdf_convert::convert_pdf_to_images(request)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn compress_pdf_file(request: CompressRequest) -> Result<CompressResult, String> {
     blocking_task(move || pdf_compress::compress_pdf(request)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn analyze_watermarks(path: String) -> Result<WatermarkAnalysis, String> {
     blocking_task(move || pdf_watermark::analyze_pdf_watermarks(&path)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn remove_watermarks_from_pdf(
     request: WatermarkRemoveRequest,
@@ -144,6 +178,7 @@ async fn remove_watermarks_from_pdf(
     blocking_task(move || pdf_watermark::remove_pdf_watermarks(request)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn convert_documents(request: ConvertRequest) -> Result<ConvertResult, String> {
     blocking_task(move || {
@@ -156,11 +191,13 @@ async fn convert_documents(request: ConvertRequest) -> Result<ConvertResult, Str
     .await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn check_convert_conflicts(request: ConvertRequest) -> Result<Vec<String>, String> {
     blocking_task(move || Ok(pdf_convert::check_convert_conflicts(request))).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn read_document_bytes(path: String) -> Result<tauri::ipc::Response, String> {
     blocking_task(move || {
@@ -174,6 +211,7 @@ async fn read_document_bytes(path: String) -> Result<tauri::ipc::Response, Strin
     }).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn save_stamped_file(request: tauri::ipc::Request<'_>) -> Result<u64, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -188,6 +226,7 @@ async fn save_stamped_file(request: tauri::ipc::Request<'_>) -> Result<u64, Stri
     blocking_task(move || seal_export::save_stamped_file(std::path::Path::new(&output_path), &data)).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn read_pdf_for_word(path: String) -> Result<tauri::ipc::Response, String> {
     blocking_task(move || {
@@ -200,6 +239,7 @@ async fn read_pdf_for_word(path: String) -> Result<tauri::ipc::Response, String>
     }).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn save_local_pdf_word(request: tauri::ipc::Request<'_>) -> Result<u64, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -218,6 +258,7 @@ async fn save_local_pdf_word(request: tauri::ipc::Request<'_>) -> Result<u64, St
     }).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn save_local_word_pdf(request: tauri::ipc::Request<'_>) -> Result<u64, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -236,6 +277,7 @@ async fn save_local_word_pdf(request: tauri::ipc::Request<'_>) -> Result<u64, St
     }).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn get_convert_engine_status() -> Result<ConvertEngineStatus, String> {
     blocking_task(move || Ok(pdf_convert::check_convert_engines())).await
@@ -281,21 +323,25 @@ fn open_file_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn get_integration_status() -> Result<IntegrationStatus, String> {
     blocking_task(move || Ok(system_integration::check_status())).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn install_finder_service() -> Result<String, String> {
     blocking_task(move || system_integration::install_macos_service()).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn uninstall_finder_service() -> Result<String, String> {
     blocking_task(move || system_integration::uninstall_macos_service()).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 fn get_windows_reg_content() -> Result<String, String> {
     system_integration::generate_windows_reg(None)
@@ -326,6 +372,7 @@ async fn reveal_in_finder(path: String) -> Result<(), String> {
     blocking_task(move || tauri_plugin_opener::reveal_item_in_dir(&path).map_err(|e| e.to_string())).await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn get_document_preview(path: String) -> Result<DocumentPreviewData, String> {
     blocking_task(move || {
@@ -338,11 +385,13 @@ async fn get_document_preview(path: String) -> Result<DocumentPreviewData, Strin
     .await
 }
 
+#[cfg(feature = "plugin-docs")]
 #[tauri::command]
 async fn quick_look_file(path: String) -> Result<(), String> {
     blocking_task(move || preview_service::quick_look_file(&path)).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
     blocking_task(move || {
@@ -351,6 +400,7 @@ async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
     }).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn read_paper_file(path: String, sha256: String) -> Result<Vec<u8>, String> {
     blocking_task(move || {
@@ -359,21 +409,25 @@ async fn read_paper_file(path: String, sha256: String) -> Result<Vec<u8>, String
     }).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn save_paper_ai_key(provider: String, key: String) -> Result<(), String> {
     blocking_task(move || paper_service::save_ai_key(&provider, &key)).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn load_paper_ai_key(provider: String) -> Result<String, String> {
     blocking_task(move || paper_service::load_ai_key(&provider)).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn paper_data_directory() -> Result<String, String> {
     paper_service::paper_data_directory()
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn import_paper_file(path: String) -> Result<paper_service::ImportedPaper, String> {
     blocking_task(move || {
@@ -382,6 +436,7 @@ async fn import_paper_file(path: String) -> Result<paper_service::ImportedPaper,
     }).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn choose_paper_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     use tauri_plugin_dialog::DialogExt;
@@ -393,6 +448,7 @@ async fn choose_paper_files(app: tauri::AppHandle) -> Result<Vec<String>, String
     }).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn export_paper_markdown(app: tauri::AppHandle, name: String, content: String) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
@@ -406,6 +462,7 @@ async fn export_paper_markdown(app: tauri::AppHandle, name: String, content: Str
     }).await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn save_paper_library(data: String) -> Result<(), String> {
     blocking_task(move || {
@@ -417,6 +474,7 @@ async fn save_paper_library(data: String) -> Result<(), String> {
     .await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn load_paper_library() -> Result<String, String> {
     blocking_task(move || {
@@ -428,6 +486,7 @@ async fn load_paper_library() -> Result<String, String> {
     .await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn export_edited_pdf_pages(
     request: paper_service::ReorderPagesRequest,
@@ -442,11 +501,13 @@ async fn export_edited_pdf_pages(
     .await
 }
 
+#[cfg(feature = "plugin-paper")]
 #[tauri::command]
 async fn save_markdown_file(path: String, content: String) -> Result<OperationResult, String> {
     blocking_task(move || paper_service::save_markdown_file(&path, &content)).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn scan_disk_clean_items() -> Result<disk_cleaner::DiskCleanScanResult, String> {
     blocking_task(move || {
@@ -461,6 +522,7 @@ async fn scan_disk_clean_items() -> Result<disk_cleaner::DiskCleanScanResult, St
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn execute_disk_clean(
     request: disk_cleaner::CleanExecutionRequest,
@@ -477,6 +539,7 @@ async fn execute_disk_clean(
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn open_windows_cleanup(app: tauri::AppHandle, target: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -499,6 +562,7 @@ async fn open_windows_cleanup(app: tauri::AppHandle, target: String) -> Result<(
     }
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn scan_installed_apps() -> Result<Vec<app_uninstaller::InstalledAppItem>, String> {
     blocking_task(move || {
@@ -510,6 +574,7 @@ async fn scan_installed_apps() -> Result<Vec<app_uninstaller::InstalledAppItem>,
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn uninstall_apps(
     request: app_uninstaller::UninstallAppsRequest,
@@ -524,6 +589,7 @@ async fn uninstall_apps(
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn scan_docker_reclaim() -> Result<docker_cleaner::DockerScanResult, String> {
     blocking_task(move || {
@@ -532,6 +598,7 @@ async fn scan_docker_reclaim() -> Result<docker_cleaner::DockerScanResult, Strin
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn execute_docker_cleanup(
     request: docker_cleaner::DockerCleanupRequest,
@@ -542,11 +609,13 @@ async fn execute_docker_cleanup(
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn scan_system_optimizer() -> Result<windows_optimizer::OptimizerScanResult, String> {
     blocking_task(move || Ok(windows_optimizer::scan_optimizer())).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn set_startup_item_enabled(
     id: String,
@@ -555,6 +624,7 @@ async fn set_startup_item_enabled(
     blocking_task(move || Ok(windows_optimizer::set_startup_item_enabled(&id, enabled))).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn delete_startup_item(
     id: String,
@@ -562,6 +632,7 @@ async fn delete_startup_item(
     blocking_task(move || Ok(windows_optimizer::delete_startup_item(&id))).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn set_windows_service_state(
     service_name: String,
@@ -571,6 +642,7 @@ async fn set_windows_service_state(
         .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn batch_disable_windows_services(
     service_names: Vec<String>,
@@ -579,6 +651,7 @@ async fn batch_disable_windows_services(
         .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn delete_disk_usage_path(path: String) -> Result<disk_usage::UsageDeleteResult, String> {
     blocking_task(move || {
@@ -588,6 +661,7 @@ async fn delete_disk_usage_path(path: String) -> Result<disk_usage::UsageDeleteR
     }).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn retry_disk_usage_delete_as_admin(
     authorization_id: u64,
@@ -599,6 +673,7 @@ async fn retry_disk_usage_delete_as_admin(
     }).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn scan_disk_usage(
     app: tauri::AppHandle,
@@ -625,23 +700,27 @@ async fn scan_disk_usage(
     .await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 async fn open_disk_clean_settings() -> Result<(), String> {
     blocking_task(move || disk_cleaner::open_full_disk_access_settings()).await
 }
 
+#[cfg(feature = "plugin-cleaner")]
 #[tauri::command]
 fn full_disk_access_enabled() -> bool {
     macos_privacy::full_disk_access_granted()
 }
 
 pub fn prepare_privacy_identity() {
+    #[cfg(feature = "plugin-cleaner")]
     macos_privacy::prepare_privacy_identity();
 }
 
 pub fn run() {
     // Check if headless CLI merge requested
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "plugin-docs")]
     if args.len() > 1 && args[1] == "cli-merge" {
         let mut paths = Vec::new();
         let mut output = None;
@@ -724,7 +803,7 @@ pub fn run() {
         None
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .setup(|app| {
             #[cfg(debug_assertions)]
             {
@@ -738,90 +817,11 @@ pub fn run() {
             initial_context: Mutex::new(initial_context),
         })
         .plugin(tauri_plugin_opener::init())
-        .manage(netdisk_service::NetdiskRequests::default())
-        .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![
-            netdisk_service::search_netdisk_source,
-            netdisk_service::cancel_netdisk_search,
-            get_launch_context,
-            poll_pending_action,
-            get_directory_contents,
-            get_quick_directories,
-            get_file_info,
-            merge_files,
-            insert_pages_into_pdf,
-            compress_pdf_file,
-            analyze_watermarks,
-            remove_watermarks_from_pdf,
-            convert_documents,
-            check_convert_conflicts,
-            read_pdf_for_word,
-            read_document_bytes,
-            save_stamped_file,
-            save_local_pdf_word,
-            save_local_word_pdf,
-            convert_pdf_to_images,
-            get_convert_engine_status,
-            pick_file_dialog,
-            open_file_path,
-            get_integration_status,
-            install_finder_service,
-            uninstall_finder_service,
-            get_windows_reg_content,
-            reveal_in_finder,
-            set_window_mode,
-            get_document_preview,
-            quick_look_file,
-            read_binary_file,
-            import_paper_file,
-            read_paper_file,
-            save_paper_ai_key,
-            load_paper_ai_key,
-            paper_data_directory,
-            choose_paper_files,
-            export_paper_markdown,
-            save_paper_library,
-            load_paper_library,
-            export_edited_pdf_pages,
-            save_markdown_file,
-            scan_disk_clean_items,
-            scan_disk_usage,
-            delete_disk_usage_path,
-            retry_disk_usage_delete_as_admin,
-            execute_disk_clean,
-            open_windows_cleanup,
-            scan_installed_apps,
-            uninstall_apps,
-            scan_docker_reclaim,
-            execute_docker_cleanup,
-            scan_system_optimizer,
-            set_startup_item_enabled,
-            delete_startup_item,
-            set_windows_service_state,
-            batch_disable_windows_services,
-            open_disk_clean_settings,
-            full_disk_access_enabled,
-            typing_store::typing_load_database,
-            typing_store::typing_save_database,
-            media_publisher::media_get_accounts,
-            media_publisher::media_save_account,
-            media_publisher::media_delete_account,
-            media_publisher::media_check_account_status,
-            media_publisher::media_batch_check_accounts,
-            media_publisher::media_get_tasks,
-            media_publisher::media_create_publish_task,
-            media_publisher::media_cancel_task,
-            media_publisher::media_retry_task,
-            media_publisher::media_clear_completed_tasks,
-            media_publisher::media_get_canned_replies,
-            media_publisher::media_save_canned_reply,
-            media_publisher::media_delete_canned_reply,
-            media_publisher::media_get_keyword_rules,
-            media_publisher::media_save_keyword_rule,
-            media_publisher::media_delete_keyword_rule,
-            media_publisher::media_inspect_video,
-            media_publisher::media_ai_polish_copy
-        ])
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(feature = "plugin-netdisk")]
+    let builder = builder.manage(netdisk_service::NetdiskRequests::default());
+    builder
+        .invoke_handler(include!(concat!(env!("OUT_DIR"), "/plugin_handler.rs")))
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

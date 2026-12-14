@@ -23,24 +23,33 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = ["plugin-docs", "plugin-paper", "plugin-cleaner", "plugin-netdisk", "plugin-typing", "plugin-media"]
+plugin-docs = ["dep:lopdf", "dep:image", "dep:flate2", "dep:zip", "dep:regex"]
+plugin-paper = ["dep:lopdf", "dep:sha2"]
+plugin-cleaner = ["dep:walkdir"]
+plugin-netdisk = ["dep:reqwest", "dep:regex", "dep:tokio"]
+plugin-typing = []
+plugin-media = []
+
 [dependencies]
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10.9"
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls", "gzip", "brotli", "system-proxy"] }
-tokio = { version = "1", features = ["sync"] }
-lopdf = "0.46.0"
-walkdir = "2.5.0"
-regex = "1.13.1"
-image = "0.25.10"
-flate2 = "1.1.10"
+sha2 = { version = "0.10.9", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls", "gzip", "brotli", "system-proxy"], optional = true }
+tokio = { version = "1", features = ["sync"], optional = true }
+lopdf = { version = "0.46.0", optional = true }
+walkdir = { version = "2.5.0", optional = true }
+regex = { version = "1.13.1", optional = true }
+image = { version = "0.25.10", optional = true }
+flate2 = { version = "1.1.10", optional = true }
 base64 = "0.23.1"
 dirs = "7.0.0"
 libc = "0.2"
-zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.2.2", default-features = false, features = ["deflate"], optional = true }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

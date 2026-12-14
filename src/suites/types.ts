@@ -2,7 +2,7 @@ import { LucideIcon } from 'lucide-react';
 
 export type SuiteId = 'docs' | 'paper' | 'cleaner' | 'netdisk' | 'typing' | 'media' | string;
 
-export type DocSubTab = 'merge' | 'convert' | 'compress' | 'watermark' | 'seal' | 'system';
+export type DocSubTab = 'merge' | 'convert' | 'compress' | 'image-compress' | 'watermark' | 'seal' | 'system';
 export type PaperSubTab = 'paper' | 'paper_library' | 'paper_reader' | 'paper_editor';
 export type CleanerSubTab =
   | 'cleaner_usage'
@@ -49,4 +49,6 @@ export interface SuiteConfig {
   defaultTab: ActiveTabId;
   subItems?: SuiteSubItem[];
   badge?: string;
+  summary?: string;
+  productName?: string;
 }

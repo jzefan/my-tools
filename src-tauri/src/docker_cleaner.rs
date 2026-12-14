@@ -2,7 +2,7 @@
 //! Defaults match Mole-style reclaim: builder prune + dangling images,
 //! never `docker system prune -a --volumes` as a silent default.
 
-use crate::pdf_convert::BoundedCommand;
+use crate::command_util::BoundedCommand;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;

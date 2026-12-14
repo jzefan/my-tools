@@ -150,12 +150,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   </div>
 
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed line-clamp-2">
-                    {suite.id === 'docs' && 'PDF 与文档合并、格式转换、压缩、水印与电子章'}
-                    {suite.id === 'paper' && '文献研读、全文高亮批注、AI 学术问答与手稿工作台'}
-                    {suite.id === 'cleaner' && '目录占用、微信与 QQ 清理、缓存与系统瘦身'}
-                    {suite.id === 'netdisk' && '百度、阿里、夸克等网盘资源搜索与收藏'}
-                    {suite.id === 'typing' && '边打字边记英语单词'}
-                    {suite.id === 'media' && '多平台短视频与图文一键分发、账号矩阵与互动管理'}
+                    {suite.summary}
                   </p>
                 </div>
 

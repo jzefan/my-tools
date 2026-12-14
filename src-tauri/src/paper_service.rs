@@ -163,8 +163,16 @@ pub fn get_or_convert_to_pdf(path: &Path) -> Result<PathBuf, String> {
         };
 
         if !cache_valid {
-            crate::pdf_convert::convert_single_word_to_pdf(path, &cached_pdf_path)
-                .map_err(|e| format!("Word 文档排版转换失败: {}", e))?;
+            #[cfg(feature = "plugin-docs")]
+            {
+                crate::pdf_convert::convert_single_word_to_pdf(path, &cached_pdf_path)
+                    .map_err(|e| format!("Word 文档排版转换失败: {}", e))?;
+            }
+            #[cfg(not(feature = "plugin-docs"))]
+            {
+                let _ = (&path, &cached_pdf_path);
+                return Err("读取 Word 需要启用文档处理".to_string());
+            }
         }
 
         return Ok(cached_pdf_path);

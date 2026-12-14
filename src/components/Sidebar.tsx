@@ -61,12 +61,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="min-w-0 flex-1">
               <div className="flex items-center space-x-1.5">
                 <span className="font-semibold text-slate-800 dark:text-slate-100 text-sm tracking-tight truncate">
-                  {enabledSuites.length === 1 && enabledSuites[0].id === 'paper'
-                    ? 'PaperDesk'
-                    : enabledSuites.length === 1 && enabledSuites[0].id === 'cleaner'
-                    ? 'Cleaner'
-                    : enabledSuites.length === 1 && enabledSuites[0].id === 'media'
-                    ? 'MediaDesk'
+                  {enabledSuites.length === 1 && enabledSuites[0].productName
+                    ? enabledSuites[0].productName
                     : 'my-tools'}
                 </span>
                 <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/50 text-indigo-600 dark:text-indigo-400 font-medium">

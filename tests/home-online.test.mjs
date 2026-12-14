@@ -11,7 +11,7 @@ function loadTs(path) {
 }
 
 test('workbench suites follow the requested order', () => {
-  const source = fs.readFileSync(new URL('../src/suites/registry.ts', import.meta.url), 'utf8');
+  const source = fs.readFileSync(new URL('../src/plugins/catalog.ts', import.meta.url), 'utf8');
   const start = source.indexOf('export const ALL_SUITES');
   const block = source.slice(start, source.indexOf('];', start));
   const ids = [...block.matchAll(/([A-Z]+_SUITE)(?!S)/g)].map((match) => match[1]);

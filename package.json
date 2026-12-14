@@ -34,6 +34,7 @@
     "package:mac-intel": "bash scripts/build-macos.sh x64",
     "package:windows": "tauri build --bundles nsis",
     "test:paper": "node --test tests/paper*.test.mjs tests/pdfjs-offline.test.mjs",
+    "clean:rust": "bash scripts/clean-rust-target.sh",
     "test:paper-ui": "node tests/run-paper-reader-ui.mjs",
     "build:paper": "tsc && vite build --mode paper",
     "build:cleaner": "tsc && vite build --mode cleaner",

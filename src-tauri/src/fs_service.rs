@@ -149,13 +149,17 @@ pub fn read_dir_content(dir_path: &str, show_hidden: bool) -> Result<DirContent,
 }
 
 pub fn read_pdf_page_count_fast(path: &Path) -> Option<u32> {
-    // Fast page count using lopdf document load with pages map
-    match lopdf::Document::load(path) {
-        Ok(doc) => {
-            let pages = doc.get_pages();
-            Some(pages.len() as u32)
+    #[cfg(feature = "plugin-docs")]
+    {
+        match lopdf::Document::load(path) {
+            Ok(doc) => Some(doc.get_pages().len() as u32),
+            Err(_) => None,
         }
-        Err(_) => None,
+    }
+    #[cfg(not(feature = "plugin-docs"))]
+    {
+        let _ = path;
+        None
     }
 }
 
